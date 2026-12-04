@@ -63,6 +63,31 @@ python scripts/collect_metadata.py --limit 32 --output data/openalex-pilot
 - Progress is saved every 1,000 new records and when the collector exits normally or with an error. Rerun with the same output directory and cap to continue. The collector replays searches from the beginning and skips saved records. Run one collector per output directory.
 - OpenAlex API limits and usage charges depend on your account. Exhausted searches can yield fewer records than the requested cap. See [OpenAlex authentication and rate limits](https://help.openalex.org/api/authentication/).
 
+## Team PDF download
+
+Use the same downloaded `data/candidates.jsonl` on every device. One coordinator initializes an existing team folder available locally through Google Drive for desktop. Set the path to that same shared folder on each device and make it available offline so verification can read the PDFs. The SHA-256 in `team_snapshot.json` pins the exact file and its order. With 40,000 candidates, batches 1 through 4 contain rows 1–10,000, 10,001–20,000, 20,001–30,000, and 30,001–40,000. Smaller snapshots are split into batches whose sizes differ by at most one. Use a new shared folder for a different candidate snapshot.
+
+```powershell
+$shared = 'G:\Shared drives\AI Scholar\PDF acquisition'
+python .\scripts\acquire_team_pdfs.py --shared $shared init
+```
+
+Run `init` once, wait for its manifest to sync, and assign one person to each batch. On separate devices, run the same command with the assigned number and name.
+
+```powershell
+python .\scripts\acquire_team_pdfs.py --shared $shared download --batch 1 --member 'Mariam'
+```
+
+Each batch stores its PDFs and one atomic JSON result per paper in its own folder. Google Drive synchronization does not provide a distributed lock. Have only one writer per batch across all devices. For a handoff, stop the previous run, wait for its uploads and the next device's downloads to finish, then rerun the same batch with the new member name. The script validates stored PDFs by size and SHA-256 before skipping them, and automatically retries temporary errors and missing or invalid PDFs. Use `--retry-unavailable` to recheck previously unavailable results.
+
+One coordinator can refresh the shared reference after synchronization. Close the CSV in Excel before replacing it.
+
+```powershell
+python .\scripts\acquire_team_pdfs.py --shared $shared report
+```
+
+`pdf_reference.csv` contains one row per candidate across all four batches, including `pending` rows. `has_open_pdf_link` describes the open PDF link in the metadata. `downloaded` means that the PDF was found and verified in the synced folder. The other statuses are `no_open_pdf`, `unavailable`, and `retryable_failure`. Paths are relative to the shared folder. Rows include the batch, source PDF links, last attempt time in UTC, member name, and errors. Regenerate the report after sync completes to reflect the latest files.
+
 ## Data schema
 
 Each line of `data/candidates.jsonl` contains one JSON record.
