@@ -180,10 +180,14 @@ def fetch(url, target, args, memory):
         time.sleep(delay)
 
 
+def pdf_relative_path(paper_id):
+    filename = hashlib.sha256(paper_id.encode("utf-8")).hexdigest() + ".pdf"
+    return f"pdfs/{filename[:2]}/{filename}"
+
+
 def acquire(record, destination, args, drive):
     paper_id = record["paper_id"]
-    filename = hashlib.sha256(paper_id.encode("utf-8")).hexdigest() + ".pdf"
-    relative = f"pdfs/{filename[:2]}/{filename}"
+    relative = pdf_relative_path(paper_id)
     target = destination / relative
     attempts = []
     transient_failure = False
@@ -201,7 +205,7 @@ def acquire(record, destination, args, drive):
                           relative_path=relative, size=size, sha256=digest)
             if drive is not None:
                 with media:
-                    drive.upload(result, filename, media)
+                    drive.upload(result, target.name, media)
             break
         transient_failure |= transient
         result.update(url=url, version=version,
@@ -223,13 +227,17 @@ def candidates(path):
     return records
 
 
+def downloaded_matches(result, destination):
+    try:
+        return pdf_fingerprint(destination / result["relative_path"]) == (
+            result["size"], result["sha256"])
+    except (FileNotFoundError, InvalidPDF):
+        return False
+
+
 def can_resume(result, destination, args):
     if result["outcome"] == "downloaded":
-        try:
-            return pdf_fingerprint(destination / result["relative_path"]) == (
-                result["size"], result["sha256"])
-        except (FileNotFoundError, InvalidPDF):
-            return False
+        return downloaded_matches(result, destination)
     return result["outcome"] in {"no_open_pdf", "unavailable"} and not args.retry_unavailable
 
 
