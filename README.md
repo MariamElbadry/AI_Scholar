@@ -37,6 +37,11 @@ flowchart TD
 
 External API access belongs to the collection workflow. The planned RAG workflow will answer from the indexed collection. Collection dates and evidence coverage will inform answers about recent work. Adding papers and refreshing the index will expand the material available for answers.
 
+## Download the team metadata
+
+Download `candidates.jsonl` from the [team Google Drive folder](https://drive.google.com/drive/folders/1otK7LhWERYrk1qeBesgFEeZTWSuJk9hF).
+Create the `data/` directory at the repository root if needed and place the file at `data/candidates.jsonl`.
+
 ## Setup and collection
 
 The metadata collector uses Python 3.10+ and the standard library. Copy a verified OpenAlex API key from your account settings and set it in your current PowerShell session.
