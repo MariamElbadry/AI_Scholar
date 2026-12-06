@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Scholar — Research chat</title>
+<link rel="stylesheet" href="desk.css">
+<script src="desk.js" defer></script>
+</head>
+<body>
+<aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+  <a class="brand" href="./index.html"><span class="brand-mark" aria-hidden="true">▤</span> AI Scholar</a>
+  <button class="new-chat" type="button"><span aria-hidden="true">＋</span> New chat</button>
+  <nav aria-label="Research tools">
+    <button class="nav-item" type="button" data-view="chat" aria-pressed="true">Research chat</button>
+    <button class="nav-item" type="button" data-view="report" aria-pressed="false">Evidence brief</button>
+  </nav>
+  <div class="sidebar-note"><span aria-hidden="true">◉</span> Local preview</div>
+</aside>
+<main class="main">
+  <header class="top">
+    <button type="button" id="nav-toggle" aria-controls="sidebar" aria-expanded="false" aria-label="Toggle navigation">☰</button>
+    <span id="view-label">Research chat</span>
+    <button type="button" id="sources-toggle" aria-controls="sources" aria-expanded="false"><span aria-hidden="true">▤</span> Sources</button>
+  </header>
+  <section class="workspace" id="chat" aria-label="Chat">
+    <div class="scroll" id="chat-scroll">
+      <div class="welcome" id="welcome">
+        <div class="papers" aria-hidden="true">
+          <div class="page page-back"><i></i><i></i><i></i></div>
+          <div class="page page-front"><b></b><i></i><i></i><i></i><i></i></div>
+          <span class="paper-tab"></span>
+        </div>
+        <h1>What are you researching?</h1>
+        <p>Ask a question about the evidence, from study methods to open research gaps.</p>
+        <div class="starters">
+          <button type="button" data-prompt="What methods did the studies use?"><i class="starter-icon methods" aria-hidden="true"></i><span>Methods</span><small>Compare study designs</small></button>
+          <button type="button" data-prompt="What did the studies find?"><i class="starter-icon findings" aria-hidden="true"></i><span>Findings</span><small>Summarize the evidence</small></button>
+          <button type="button" data-prompt="What research gaps remain?"><i class="starter-icon gaps" aria-hidden="true"></i><span>Research gaps</span><small>Find open questions</small></button>
+        </div>
+      </div>
+      <div id="messages" class="messages" role="log" aria-label="Conversation"></div>
+    </div>
+    <form id="composer">
+      <label class="sr-only" for="prompt">Research question</label>
+      <div class="compose-box"><input id="prompt" aria-describedby="research-scope" placeholder="Ask a research question…" required autocomplete="off"><button type="submit" aria-label="Send question">↑</button></div>
+      <p class="research-scope" id="research-scope"><strong>AI research only</strong><span>More fields coming later.</span></p>
+      <p>Demo responses use sample sources.</p>
+    </form>
+  </section>
+  <section id="report" class="report" hidden>
+    <h1>Evidence brief</h1>
+    <p class="subtitle">AI-assisted learning · Sample report</p>
+    <h2>What the studies found</h2>
+    <p>Short-term improvements were reported, while evidence on longer-term learning remains limited. <button class="citation" type="button" data-source="1" aria-label="Show source 1">1</button></p>
+    <h2>What to investigate next</h2>
+    <p>Longitudinal studies across multiple institutions could test whether gains persist and generalize. <button class="citation" type="button" data-source="2" aria-label="Show source 2">2</button></p>
+  </section>
+</main>
+<aside id="sources" class="sources" aria-labelledby="sources-title" tabindex="-1" hidden>
+  <div class="sources-head"><h2 id="sources-title">Sample sources</h2><button type="button" id="close-sources" aria-label="Close sources">×</button></div>
+  <article id="source-1" tabindex="-1"><span class="citation">1</span><h3>Measuring learning beyond the intervention</h3><p>Outcomes were measured shortly after the intervention, with limited follow-up.</p><small>Limitations · Page 12</small></article>
+  <article id="source-2" tabindex="-1"><span class="citation">2</span><h3>AI-assisted instruction across classrooms</h3><p>Participants were recruited from one institution. The authors suggest expanding recruitment in future studies.</p><small>Research gap · Page 8</small></article>
+</aside>
+</body>
+</html>
