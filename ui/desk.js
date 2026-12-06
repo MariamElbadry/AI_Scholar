@@ -10,6 +10,10 @@ const sourceToggle = get("sources-toggle");
 const sources = get("sources");
 const tabs = document.querySelectorAll("[data-view]");
 let sourceTrigger = sourceToggle;
+const sendButton = get("composer").querySelector("[type=submit]");
+let pending = null;
+let history = [];
+let summary = "";
 
 function setNavigation(open) {
   sidebar.classList.toggle("open", open);
@@ -41,7 +45,9 @@ function closeSources(restoreFocus = true) {
   if (restoreFocus) sourceTrigger.focus();
 }
 
-function ask(question) {
+async function ask(question) {
+  if (pending) return;
+
   welcome.hidden = true;
   const message = document.createElement("p");
   message.className = "message user";
@@ -51,26 +57,43 @@ function ask(question) {
   answer.className = "message assistant";
   const author = document.createElement("b");
   author.textContent = "AI Scholar";
-  answer.append(author);
-
-  const methods = /\b(methods?|design|measure)\b/i.test(question);
-  const gaps = /\b(gaps?|future|limitations?)\b/i.test(question);
-  const text = methods
-    ? "The sample studies primarily used short-term outcome measures and recruited students from a single institution."
-    : gaps
-      ? "The main gaps are limited follow-up and single-site recruitment. A study across multiple institutions could test whether the gains persist."
-      : "The sample evidence describes short-term learning gains, with limited evidence about longer-term outcomes.";
-  const citation = document.createElement("button");
-  citation.className = "citation";
-  citation.type = "button";
-  citation.dataset.source = gaps ? "2" : "1";
-  citation.textContent = citation.dataset.source;
-  citation.setAttribute("aria-label", "Show source " + citation.dataset.source);
-  answer.append(text, " ", citation);
+  const responseText = document.createElement("div");
+  responseText.style.whiteSpace = "pre-wrap";
+  responseText.textContent = "Waiting for Qwen…";
+  answer.append(author, responseText);
   messages.append(message, answer);
   prompt.value = "";
+
   const scroll = get("chat-scroll");
   scroll.scrollTop = scroll.scrollHeight;
+  const request = new AbortController();
+  pending = request;
+  sendButton.disabled = true;
+  try {
+    const response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, history, summary }),
+      signal: request.signal,
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "The chat service is unavailable.");
+    if (request.signal.aborted) return;
+    summary = data.summary;
+    history = [...data.recent, { question, answer: data.answer }];
+    responseText.textContent = data.answer;
+  } catch (error) {
+    if (!request.signal.aborted) {
+      responseText.textContent = error.message || "Could not reach the chat service.";
+      if (!prompt.value) prompt.value = question;
+    }
+  } finally {
+    if (pending === request) {
+      pending = null;
+      sendButton.disabled = false;
+    }
+    if (answer.isConnected) scroll.scrollTop = scroll.scrollHeight;
+  }
 }
 
 for (const tab of tabs) tab.addEventListener("click", () => showView(tab.dataset.view));
@@ -82,6 +105,11 @@ for (const button of document.querySelectorAll("[data-prompt]")) {
 }
 
 document.querySelector(".new-chat").addEventListener("click", () => {
+  pending?.abort();
+  history = [];
+  summary = "";
+  pending = null;
+  sendButton.disabled = false;
   showView("chat");
   messages.replaceChildren();
   welcome.hidden = false;
