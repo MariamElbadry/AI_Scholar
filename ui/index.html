@@ -9,20 +9,31 @@
 </head>
 <body>
 <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
-  <a class="brand" href="./index.html"><span class="brand-mark" aria-hidden="true">▤</span> AI Scholar</a>
+  <a class="brand" href="./index.html" id="brand-link"><span class="brand-mark" aria-hidden="true">▤</span> AI Scholar</a>
   <button class="new-chat" type="button"><span aria-hidden="true">＋</span> New chat</button>
+
   <nav aria-label="Research tools">
     <button class="nav-item" type="button" data-view="chat" aria-pressed="true">Research chat</button>
     <button class="nav-item" type="button" data-view="report" aria-pressed="false">Evidence brief</button>
   </nav>
-  <div class="sidebar-note"><span aria-hidden="true">◉</span> Local preview</div>
+
+  <div class="chat-history">
+    <h3>Recent chats</h3>
+    <div id="chat-list" class="chat-list">
+      <!-- Conversations will be loaded from the backend -->
+    </div>
+  </div>
+
+  <div class="sidebar-note"><span aria-hidden="true">◉</span> Local Qwen · qwen3:4b</div>
 </aside>
+
 <main class="main">
   <header class="top">
     <button type="button" id="nav-toggle" aria-controls="sidebar" aria-expanded="false" aria-label="Toggle navigation">☰</button>
     <span id="view-label">Research chat</span>
     <button type="button" id="sources-toggle" aria-controls="sources" aria-expanded="false"><span aria-hidden="true">▤</span> Sources</button>
   </header>
+
   <section class="workspace" id="chat" aria-label="Chat">
     <div class="scroll" id="chat-scroll">
       <div class="welcome" id="welcome">
@@ -41,13 +52,18 @@
       </div>
       <div id="messages" class="messages" role="log" aria-label="Conversation"></div>
     </div>
+
     <form id="composer">
       <label class="sr-only" for="prompt">Research question</label>
-      <div class="compose-box"><input id="prompt" maxlength="4000" aria-describedby="research-scope" placeholder="Ask a research question…" required autocomplete="off"><button type="submit" aria-label="Send question">↑</button></div>
+      <div class="compose-box">
+        <textarea id="prompt" rows="1" maxlength="4000" aria-describedby="research-scope" placeholder="Ask a research question…" required></textarea>
+        <button id="send-btn" type="submit" aria-label="Send question">↑</button>
+      </div>
       <p class="research-scope" id="research-scope"><strong>AI research only</strong><span>More fields coming later.</span></p>
       <p>Local Qwen preview. Paper search is currently unavailable.</p>
     </form>
   </section>
+
   <section id="report" class="report" hidden>
     <h1>Evidence brief</h1>
     <p class="subtitle">AI-assisted learning · Sample report</p>
@@ -57,6 +73,7 @@
     <p>Longitudinal studies across multiple institutions could test whether gains persist and generalize. <button class="citation" type="button" data-source="2" aria-label="Show source 2">2</button></p>
   </section>
 </main>
+
 <aside id="sources" class="sources" aria-labelledby="sources-title" tabindex="-1" hidden>
   <div class="sources-head"><h2 id="sources-title">Sample sources</h2><button type="button" id="close-sources" aria-label="Close sources">×</button></div>
   <article id="source-1" tabindex="-1"><span class="citation">1</span><h3>Measuring learning beyond the intervention</h3><p>Outcomes were measured shortly after the intervention, with limited follow-up.</p><small>Limitations · Page 12</small></article>
