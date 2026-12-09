@@ -488,6 +488,58 @@ function openSources(trigger, number) {
   (number ? get("source-" + number) : sources).focus();
 }
 
+function renderSourcesPanel(sourcesList, routeOutcome) {
+  if (!Array.isArray(sourcesList) || !sourcesList.length) return;
+
+  const head = sources.querySelector(".sources-head");
+  const titleEl = get("sources-title");
+  if (titleEl) {
+    titleEl.textContent =
+      routeOutcome === "web_search" ? "Web fallback sources" : "Retrieved paper sources";
+  }
+
+  const fragment = document.createDocumentFragment();
+  if (head) fragment.append(head);
+
+  for (const src of sourcesList) {
+    const article = document.createElement("article");
+    article.id = `source-${src.index}`;
+    article.tabIndex = -1;
+
+    const badge = document.createElement("span");
+    badge.className = "citation";
+    badge.textContent = String(src.index);
+
+    const h3 = document.createElement("h3");
+    if (src.url) {
+      const link = document.createElement("a");
+      link.href = src.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = src.title || "Source";
+      h3.append(link);
+    } else {
+      h3.textContent = src.title || "Untitled Paper";
+    }
+
+    const p = document.createElement("p");
+    p.textContent = src.snippet || "";
+
+    const meta = document.createElement("small");
+    if (src.type === "paper") {
+      const pageLabel = src.page != null ? `Page ${src.page}` : "Page N/A";
+      meta.textContent = `${src.section_path || "Section"} · ${pageLabel}`;
+    } else {
+      meta.textContent = src.url || "External web search";
+    }
+
+    article.append(badge, h3, p, meta);
+    fragment.append(article);
+  }
+
+  sources.replaceChildren(fragment);
+}
+
 function closeSources(restoreFocus = true) {
   sources.hidden = true;
   sourceToggle.setAttribute("aria-expanded", "false");
@@ -647,6 +699,9 @@ async function ask(question) {
         if (payload.assistant_message?.content) {
           streamState.rawAnswer = payload.assistant_message.content;
           streamState.contentEl.innerHTML = renderMarkdown(streamState.rawAnswer);
+        }
+        if (Array.isArray(payload.sources) && payload.sources.length) {
+          renderSourcesPanel(payload.sources, payload.route_outcome);
         }
         if (currentConversationId === targetConversationId) {
           scrollToBottomIfNearEnd();

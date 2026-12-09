@@ -1,0 +1,238 @@
+"""RAG & Query Router bridge for AI Scholar.
+
+Right now the RAG system is not connected yet, so `get_rag_retriever()` returns
+`None` and in-scope questions fall back to web search (if `ddgs` is installed)
+or direct Qwen responses (`llm_direct`).
+
+When your RAG system is ready:
+1. Implement `retrieve(query: str, top_k: int = 5) -> list[RetrievedChunk]`
+   (either via `KnowledgeBaseRetriever` or your own custom retriever class), OR
+2. Call `set_rag_retriever(your_retriever)` at startup.
+No changes to `chat_service.py` or the frontend are required.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+from typing import Optional
+
+from backend.services.qwen_service import generate_response
+from query_router import (
+    FIXED_OUT_OF_SCOPE_REPLY,
+    BaseRetriever,
+    KnowledgeBaseRetriever,
+    RetrievedChunk,
+    RouteDecision,
+    ScopeResult,
+    check_scope,
+    route_query,
+)
+
+# Optional environment-based auto-configuration for FAISS RAG
+RAG_INDEX_PATH = os.getenv("AI_SCHOLAR_FAISS_INDEX", "")
+RAG_CHUNKS_PATH = os.getenv("AI_SCHOLAR_CHUNKS_PATH", "")
+RAG_SCORE_THRESHOLD = float(os.getenv("AI_SCHOLAR_KB_THRESHOLD", "0.55"))
+ENABLE_WEB_SEARCH = os.getenv("AI_SCHOLAR_ENABLE_WEB_SEARCH", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+
+_rag_retriever: Optional[BaseRetriever] = None
+_rag_initialized = False
+
+
+def set_rag_retriever(retriever: Optional[BaseRetriever]) -> None:
+    """Plug in a custom RAG retriever at runtime."""
+    global _rag_retriever, _rag_initialized
+    _rag_retriever = retriever
+    _rag_initialized = True
+
+
+def _load_chunks_jsonl(path: Path) -> list[dict]:
+    records: list[dict] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                records.append(json.loads(line))
+    return records
+
+
+def get_rag_retriever() -> Optional[BaseRetriever]:
+    """Return the active RAG retriever, or None if RAG is not connected yet."""
+    global _rag_retriever, _rag_initialized
+    if _rag_initialized:
+        return _rag_retriever
+
+    _rag_initialized = True
+    if RAG_INDEX_PATH and RAG_CHUNKS_PATH:
+        idx_path = Path(RAG_INDEX_PATH)
+        chunks_path = Path(RAG_CHUNKS_PATH)
+        if idx_path.exists() and chunks_path.exists():
+            try:
+                records = _load_chunks_jsonl(chunks_path)
+                retriever = KnowledgeBaseRetriever(
+                    index_path=str(idx_path),
+                    chunks_records=records,
+                )
+                if retriever.is_ready:
+                    _rag_retriever = retriever
+            except Exception as exc:
+                print(f"[RAG INIT WARNING] Could not load FAISS index: {exc}")
+                _rag_retriever = None
+
+    return _rag_retriever
+
+
+def is_rag_ready() -> bool:
+    retriever = get_rag_retriever()
+    return retriever is not None and retriever.is_ready
+
+
+async def classify_scope_with_qwen(
+    question: str,
+    recent_messages: Optional[list[dict]] = None,
+) -> ScopeResult:
+    """Use Qwen as a lightweight scope gate when rule-based keywords are ambiguous."""
+    history_snippet = ""
+    if recent_messages:
+        last_turns = recent_messages[-4:]
+        history_snippet = "\n".join(
+            f"{m.get('role', 'user')}: {str(m.get('content', ''))[:200]}"
+            for m in last_turns
+        )
+
+    prompt = f"""Classify whether the user's latest message is IN_SCOPE or OUT_OF_SCOPE for AI Scholar.
+
+AI Scholar scope:
+- Artificial intelligence, machine learning, deep learning, LLMs, NLP, computer vision, RAG, embeddings, robotics, AI benchmarks/papers, and applied AI research (AI in healthcare, education, finance, agriculture, energy, cybersecurity).
+- Follow-up questions or clarifications referring to an ongoing AI research conversation.
+
+Out of scope:
+- Everyday non-AI topics (cooking, weather, sports, entertainment, travel, general trivia, personal advice unrelated to AI research).
+
+Recent conversation (if any):
+{history_snippet or "None"}
+
+Latest user message:
+{question}
+
+Reply with ONLY one word: IN_SCOPE or OUT_OF_SCOPE."""
+
+    try:
+        verdict = await generate_response(
+            messages=[{"role": "user", "content": prompt}],
+            system_prompt="You are a strict topic classifier. Output only IN_SCOPE or OUT_OF_SCOPE.",
+            options={"temperature": 0.0, "num_predict": 16},
+        )
+        normalized = verdict.strip().upper()
+        if "IN_SCOPE" in normalized and "OUT_OF_SCOPE" not in normalized:
+            return ScopeResult(
+                in_scope=True,
+                reason="Classified as in-scope by Qwen scope gate",
+                fixed_reply=None,
+                is_ambiguous=False,
+            )
+    except Exception as exc:
+        print(f"[SCOPE GATE WARNING] {exc!r}")
+
+    return ScopeResult(
+        in_scope=False,
+        reason="Classified as out-of-scope (ambiguous query)",
+        fixed_reply=FIXED_OUT_OF_SCOPE_REPLY,
+        is_ambiguous=False,
+    )
+
+
+async def resolve_route(
+    question: str,
+    recent_messages: Optional[list[dict]] = None,
+) -> RouteDecision:
+    """Run scope check (with Qwen gate for ambiguous queries) and route the query."""
+    scope = check_scope(question)
+    if scope.is_ambiguous:
+        scope = await classify_scope_with_qwen(question, recent_messages=recent_messages)
+
+    retriever = get_rag_retriever()
+    return await asyncio.to_thread(
+        route_query,
+        question,
+        retriever=retriever,
+        kb_score_threshold=RAG_SCORE_THRESHOLD,
+        enable_web_search=ENABLE_WEB_SEARCH,
+        allow_llm_fallback_without_kb=True,
+        scope_override=scope,
+    )
+
+
+def build_routed_system_prompt(base_prompt: str, decision: RouteDecision) -> str:
+    """Augment Qwen's system prompt with retrieved KB chunks or web results."""
+    if decision.outcome == "knowledge_base" and decision.kb_chunks:
+        evidence_lines = []
+        for idx, chunk in enumerate(decision.kb_chunks, start=1):
+            page_str = f"p. {chunk.page}" if chunk.page is not None else "page N/A"
+            evidence_lines.append(
+                f"[{idx}] {chunk.title} ({chunk.paper_id} | {chunk.section_path} | {page_str})\n"
+                f"{chunk.text}"
+            )
+        evidence_block = "\n\n".join(evidence_lines)
+        return (
+            f"{base_prompt.strip()}\n\n"
+            "You have retrieved evidence from the AI Scholar paper collection below.\n"
+            "Answer the user's question grounded in these sources, cite them inline using [1], [2], etc., "
+            "and do not invent citations or facts not supported by the evidence.\n\n"
+            f"Retrieved Paper Evidence:\n{evidence_block}"
+        )
+
+    if decision.outcome == "web_search" and decision.web_results:
+        web_lines = []
+        for idx, item in enumerate(decision.web_results, start=1):
+            url_part = f" ({item.url})" if item.url else ""
+            web_lines.append(f"[{idx}] {item.title}{url_part}\n{item.snippet}")
+        web_block = "\n\n".join(web_lines)
+        return (
+            f"{base_prompt.strip()}\n\n"
+            "The local AI Scholar paper collection is not available for this query, so external web search "
+            "results are provided below as a fallback.\n"
+            "Clearly note that these findings come from external web search rather than the local paper collection, "
+            "cite sources using [1], [2], etc., and do not fabricate unsupported details.\n\n"
+            f"Web Search Results:\n{web_block}"
+        )
+
+    return base_prompt
+
+
+def extract_sources_payload(decision: RouteDecision) -> list[dict]:
+    """Serialize KB chunks or web search results for the API/UI sources panel."""
+    if decision.outcome == "knowledge_base":
+        return [
+            {
+                "index": idx,
+                "type": "paper",
+                "title": chunk.title,
+                "paper_id": chunk.paper_id,
+                "section_path": chunk.section_path,
+                "page": chunk.page,
+                "snippet": chunk.text,
+                "score": round(chunk.score, 4),
+            }
+            for idx, chunk in enumerate(decision.kb_chunks, start=1)
+        ]
+
+    if decision.outcome == "web_search":
+        return [
+            {
+                "index": idx,
+                "type": "web",
+                "title": item.title,
+                "url": item.url,
+                "snippet": item.snippet,
+            }
+            for idx, item in enumerate(decision.web_results, start=1)
+        ]
+
+    return []

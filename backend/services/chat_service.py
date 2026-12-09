@@ -12,9 +12,16 @@ from backend.services.memory_service import (
     refresh_conversation_summary,
 )
 from backend.services.qwen_service import (
+    SYSTEM_PROMPT,
     generate_response,
     generate_response_stream,
 )
+from backend.services.rag_service import (
+    build_routed_system_prompt,
+    extract_sources_payload,
+    resolve_route,
+)
+from query_router import FIXED_OUT_OF_SCOPE_REPLY
 
 
 async def generate_conversation_title(first_message: str) -> str:
@@ -192,15 +199,25 @@ async def send_message(
         print(f"[MEMORY ERROR] {error}")
         messages = _get_fallback_history(db, conversation_id)
 
-    try:
-        answer = await generate_response(messages)
-    except Exception as error:
-        print(f"[QWEN ERROR] {error!r}")
-        return {
-            "user_message": user_message,
-            "assistant_message": None,
-            "error": "The AI model is currently unavailable. Make sure Ollama is running with qwen3:4b.",
-        }
+    decision = await resolve_route(content, recent_messages=messages[:-1])
+    sources = extract_sources_payload(decision)
+
+    if decision.outcome in ("out_of_scope", "insufficient_evidence"):
+        answer = decision.reply_text or FIXED_OUT_OF_SCOPE_REPLY
+    else:
+        routed_system_prompt = build_routed_system_prompt(SYSTEM_PROMPT, decision)
+        try:
+            answer = await generate_response(
+                messages,
+                system_prompt=routed_system_prompt,
+            )
+        except Exception as error:
+            print(f"[QWEN ERROR] {error!r}")
+            return {
+                "user_message": user_message,
+                "assistant_message": None,
+                "error": "The AI model is currently unavailable. Make sure Ollama is running with qwen3:4b.",
+            }
 
     try:
         assistant_message = Message(
@@ -220,18 +237,21 @@ async def send_message(
         fallback_title = build_fallback_title(content)
         conversation.title = fallback_title
         db.commit()
-        asyncio.create_task(
-            _refine_title_background(conversation_id, content, fallback_title)
-        )
+        if decision.outcome != "out_of_scope":
+            asyncio.create_task(
+                _refine_title_background(conversation_id, content, fallback_title)
+            )
 
     db.refresh(conversation)
 
-    if needs_summary_update:
+    if needs_summary_update and decision.outcome != "out_of_scope":
         asyncio.create_task(refresh_conversation_summary(conversation_id))
 
     return {
         "user_message": user_message,
         "assistant_message": assistant_message,
+        "route_outcome": decision.outcome,
+        "sources": sources,
         "error": None,
     }
 
@@ -275,25 +295,36 @@ async def send_message_stream(
         print(f"[MEMORY ERROR] {error}")
         messages = _get_fallback_history(db, conversation_id)
 
-    chunks: list[str] = []
-    try:
-        async for token in generate_response_stream(messages):
-            chunks.append(token)
-            yield ("token", {"content": token})
-    except Exception as error:
-        print(f"[QWEN STREAM ERROR] {error!r}")
-        yield (
-            "error",
-            {
-                "message": "The AI model is currently unavailable. Make sure Ollama is running with qwen3:4b.",
-                "status": 503,
-            },
-        )
-        return
+    decision = await resolve_route(content, recent_messages=messages[:-1])
+    sources = extract_sources_payload(decision)
 
-    full_answer = "".join(chunks).strip()
-    if not full_answer:
-        full_answer = "I could not generate a response. Please try again."
+    if decision.outcome in ("out_of_scope", "insufficient_evidence"):
+        full_answer = decision.reply_text or FIXED_OUT_OF_SCOPE_REPLY
+        yield ("token", {"content": full_answer})
+    else:
+        routed_system_prompt = build_routed_system_prompt(SYSTEM_PROMPT, decision)
+        chunks: list[str] = []
+        try:
+            async for token in generate_response_stream(
+                messages,
+                system_prompt=routed_system_prompt,
+            ):
+                chunks.append(token)
+                yield ("token", {"content": token})
+        except Exception as error:
+            print(f"[QWEN STREAM ERROR] {error!r}")
+            yield (
+                "error",
+                {
+                    "message": "The AI model is currently unavailable. Make sure Ollama is running with qwen3:4b.",
+                    "status": 503,
+                },
+            )
+            return
+
+        full_answer = "".join(chunks).strip()
+        if not full_answer:
+            full_answer = "I could not generate a response. Please try again."
 
     try:
         assistant_message = Message(
@@ -313,13 +344,14 @@ async def send_message_stream(
         fallback_title = build_fallback_title(content)
         conversation.title = fallback_title
         db.commit()
-        asyncio.create_task(
-            _refine_title_background(conversation_id, content, fallback_title)
-        )
+        if decision.outcome != "out_of_scope":
+            asyncio.create_task(
+                _refine_title_background(conversation_id, content, fallback_title)
+            )
 
     db.refresh(conversation)
 
-    if needs_summary_update:
+    if needs_summary_update and decision.outcome != "out_of_scope":
         asyncio.create_task(refresh_conversation_summary(conversation_id))
 
     yield (
@@ -331,5 +363,7 @@ async def send_message_stream(
             "conversation": schemas.ConversationResponse.model_validate(
                 conversation
             ).model_dump(mode="json"),
+            "route_outcome": decision.outcome,
+            "sources": sources,
         },
     )

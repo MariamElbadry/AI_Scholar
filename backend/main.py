@@ -144,6 +144,8 @@ async def send_chat_message(
         "assistant_message": schemas.MessageResponse.model_validate(
             result["assistant_message"]
         ),
+        "route_outcome": result.get("route_outcome"),
+        "sources": result.get("sources", []),
     }
 
 
