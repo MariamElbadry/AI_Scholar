@@ -248,7 +248,7 @@ def test_account_papers_and_private_history(client, users, tmp_path, monkeypatch
     chunks.write_text(json.dumps({
         "source_id": "openalex:W123", "chunk_id": "openalex:W123::c01",
         "title": "Dental detection", "page_start": 3, "page_end": 4,
-        "source_url": "https://example.org/paper", "text": "Dental AI uses YOLO.",
+        "source_url": "https://example.org/paper", "text": "Dental AI uses YOLO. The study evaluates detection of dental lesions in X-rays.",
     }) + "\n", encoding="utf8")
     monkeypatch.setattr(retrieval, "CHUNKS", chunks)
     monkeypatch.setattr(retrieval, "KB", tmp_path)
@@ -310,3 +310,58 @@ def test_configured_retriever_and_citation_guard(client, users, monkeypatch):
     assert response.json()["sources"][0]["title"] == "Configured study"
     # The mock returns an uncited title, which must never become the saved answer.
     assert "verify" in response.json()["assistant_message"]["content"]
+
+
+@pytest.mark.parametrize("suffix", ["/messages", "/messages/stream"])
+def test_blank_messages_are_rejected(client, users, suffix):
+    headers = _auth(users["other"]["access_token"])
+    chat = client.post("/api/chats", json={"title": "Blank"}, headers=headers).json()
+    path = f"/api/chats/{chat['id']}"
+    assert client.post(path + suffix, json={"content": " \n\t "}, headers=headers).status_code == 422
+    assert client.get(path, headers=headers).json()["messages"] == []
+
+
+def test_model_failure_is_not_a_refusal(client, users, monkeypatch):
+    from backend.services import rag_service
+
+    async def unavailable(**kwargs):
+        raise ConnectionError("No model")
+
+    monkeypatch.setattr(rag_service, "generate_response", unavailable)
+    monkeypatch.setattr(chat_service, "resolve_route", rag_service.resolve_route)
+    token = users["other"]["access_token"]
+    chat = client.post("/api/chats", json={"title": "Scope"}, headers=_auth(token)).json()
+    result = _ask(client, token, chat["id"], "Could you explain that?")["done"]
+    assert result["route_outcome"] == "model_unavailable"
+    assert "Ollama" in result["assistant_message"]["content"]
+    result = _ask(client, token, chat["id"], "كيف أعمل وصفة كيك؟")["done"]
+    assert result["route_outcome"] == "out_of_scope"
+    assert "خارج نطاق" in result["assistant_message"]["content"]
+
+
+def test_citation_guard_keeps_partially_cited_answer():
+    answer = chat_service.grounded_answer("Supported [1]. Verify independently [9].", [{"index": 1}])
+    assert "Supported [1]. Verify independently." in answer
+    assert "[9]" not in answer and "verify those claims" in answer
+
+
+def test_local_relevance_and_minimum_length(tmp_path, monkeypatch):
+    from scripts import retrieval
+
+    def record(i, title, text):
+        return dict(chunk_id=str(i), source_id=str(i), title=title, text=text)
+
+    chunks = tmp_path / "chunks.jsonl"
+    chunks.write_text("\n".join(map(json.dumps, [
+        record(1, "Model dental detection", "Just a short heading"),
+        record(2, "Dental detection", "Dental detection uses images from clinical datasets to identify lesions."),
+        record(3, "Model evaluation", "The study evaluates classification of handwritten digits with a model."),
+    ])), encoding="utf8")
+    monkeypatch.setattr(retrieval, "CHUNKS", chunks)
+    monkeypatch.setattr(retrieval, "KB", tmp_path)
+    monkeypatch.setattr(retrieval, "CACHE", tmp_path / "fts.db")
+    monkeypatch.delenv("SCHOLAR_EMBED_MODEL", raising=False)
+    monkeypatch.delenv("AI_SCHOLAR_LOCAL_MIN_RELEVANCE", raising=False)
+    papers, _ = retrieval.search("model dental detection")
+    assert [p["chunk_id"] for p in papers] == ["2"]
+    assert retrieval.search("model lattice gauge renormalization QCD")[0] == []

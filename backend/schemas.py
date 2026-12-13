@@ -46,7 +46,12 @@ class TokenResponse(BaseModel):
 # =========================
 
 class MessageCreate(BaseModel):
-    content: str = Field(min_length=1)
+    content: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def strip_content(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 class MessageResponse(BaseModel):

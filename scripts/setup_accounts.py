@@ -20,8 +20,11 @@ OLLAMA = "http://127.0.0.1:11434/api/"
 
 
 def verify(path):
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    actual = digest.hexdigest()
     if actual != DIGEST:
         raise ValueError("The paper file does not match the verified team copy. "
                          "Check the file or move the existing copy aside before retrying.")

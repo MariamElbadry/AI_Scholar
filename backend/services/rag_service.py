@@ -13,13 +13,14 @@ from typing import Optional
 from backend.services.qwen_service import generate_response
 from scripts import retrieval
 from query_router import (
-    FIXED_OUT_OF_SCOPE_REPLY,
     BaseRetriever,
     KnowledgeBaseRetriever,
     RetrievedChunk,
     RouteDecision,
     ScopeResult,
     check_scope,
+    model_unavailable_reply,
+    retrieval_failed_reply,
     route_query,
 )
 
@@ -27,6 +28,7 @@ from query_router import (
 RAG_INDEX_PATH = os.getenv("AI_SCHOLAR_FAISS_INDEX", "")
 RAG_CHUNKS_PATH = os.getenv("AI_SCHOLAR_CHUNKS_PATH", "")
 RAG_SCORE_THRESHOLD = float(os.getenv("AI_SCHOLAR_KB_THRESHOLD", "0.55"))
+
 
 
 @dataclass
@@ -40,19 +42,25 @@ class LocalPapers:
         return retrieval.CHUNKS.is_file()
 
     def retrieve(self, query, top_k=5):
-        papers, _ = retrieval.search(query)
-        return [
-            LocalChunk(
-                chunk_id=item["chunk_id"], paper_id=item["source_id"],
-                title=item["title"], section_path=item.get("section") or "",
-                page=item.get("page_start") or item.get("page"), text=item["text"],
-                score=item["rank_score"],
-                metadata={k: item.get(k) for k in (
-                    "publication_year", "page_start", "page_end", "source_url", "doi"
-                )},
+        papers, _ = retrieval.search(query, limit=top_k)
+        chunks = []
+        for item in papers[:top_k]:
+            text = (item.get("text") or "").strip()
+            if len(text) < retrieval.MIN_PASSAGE_CHARS:
+                continue
+            chunks.append(
+                LocalChunk(
+                    chunk_id=item["chunk_id"], paper_id=item["source_id"],
+                    title=item["title"], section_path=item.get("section") or "",
+                    page=item.get("page_start") or item.get("page"), text=text,
+                    # Relevance, not rank: the router compares it to the floor.
+                    score=item["relevance"],
+                    metadata={k: item.get(k) for k in (
+                        "publication_year", "page_start", "page_end", "source_url", "doi"
+                    )},
+                )
             )
-            for item in papers[:top_k]
-        ]
+        return chunks
 
 
 _rag_retriever: Optional[BaseRetriever] = None
@@ -109,6 +117,10 @@ def is_rag_ready() -> bool:
     return retriever is not None and retriever.is_ready
 
 
+class ModelUnavailableError(RuntimeError):
+    """The local Qwen model could not be reached or did not answer."""
+
+
 async def classify_scope_with_qwen(
     question: str,
     recent_messages: Optional[list[dict]] = None,
@@ -145,23 +157,27 @@ Reply with ONLY one word: IN_SCOPE or OUT_OF_SCOPE."""
             system_prompt="You are a strict topic classifier. Output only IN_SCOPE or OUT_OF_SCOPE.",
             options={"temperature": 0.0, "num_predict": 16},
         )
-        normalized = verdict.strip().upper()
-        if "IN_SCOPE" in normalized and "OUT_OF_SCOPE" not in normalized:
-            return ScopeResult(
-                in_scope=True,
-                reason="Classified as in-scope by Qwen scope gate",
-                fixed_reply=None,
-                is_ambiguous=False,
-            )
     except Exception as exc:
-        print(f"[SCOPE GATE WARNING] {exc!r}")
+        # A missing or stopped model is not the user's question being off-topic.
+        raise ModelUnavailableError(f"The scope gate could not reach the model: {exc!r}") from exc
 
-    return ScopeResult(
-        in_scope=False,
-        reason="Classified as out-of-scope (ambiguous query)",
-        fixed_reply=FIXED_OUT_OF_SCOPE_REPLY,
-        is_ambiguous=False,
-    )
+    normalized = verdict.strip().upper()
+    if normalized == "OUT_OF_SCOPE":
+        return ScopeResult(
+            in_scope=False,
+            reason="Classified as out-of-scope by Qwen scope gate",
+            fixed_reply=None,
+            is_ambiguous=False,
+        )
+    if normalized == "IN_SCOPE":
+        return ScopeResult(
+            in_scope=True,
+            reason="Classified as in-scope by Qwen scope gate",
+            fixed_reply=None,
+            is_ambiguous=False,
+        )
+
+    raise ModelUnavailableError("The scope gate did not return a valid verdict")
 
 
 async def resolve_route(
@@ -171,16 +187,29 @@ async def resolve_route(
     """Run scope check (with Qwen gate for ambiguous queries) and route the query."""
     scope = check_scope(question)
     if scope.is_ambiguous:
-        scope = await classify_scope_with_qwen(question, recent_messages=recent_messages)
+        try:
+            scope = await classify_scope_with_qwen(question, recent_messages=recent_messages)
+        except ModelUnavailableError as exc:
+            logging.warning("Scope gate unavailable: %s", exc)
+            return RouteDecision(
+                outcome="model_unavailable",
+                scope=scope,
+                reason="The local Qwen model is not reachable",
+                reply_text=model_unavailable_reply(question),
+            )
 
-    retriever = get_rag_retriever()
     try:
+        retriever = get_rag_retriever()
         return await asyncio.to_thread(
             route_query,
             question,
             retriever=retriever,
-            # Local reciprocal ranks are ordering scores, not cosine similarities.
-            kb_score_threshold=0 if isinstance(retriever, LocalPapers) else RAG_SCORE_THRESHOLD,
+            # Local passages carry a 0-1 relevance score; the FAISS index carries
+            # cosine similarity. Each gets its own floor.
+            kb_score_threshold=(
+                retrieval.local_min_relevance() if isinstance(retriever, LocalPapers)
+                else RAG_SCORE_THRESHOLD
+            ),
             enable_web_search=False,
             allow_llm_fallback_without_kb=False,
             scope_override=scope,
@@ -189,7 +218,7 @@ async def resolve_route(
         logging.exception("Paper retrieval failed")
         return RouteDecision(
             outcome="insufficient_evidence", scope=scope, reason="Retrieval unavailable",
-            reply_text="I couldn’t search the papers. Please try again later.",
+            reply_text=retrieval_failed_reply(question),
         )
 
 
