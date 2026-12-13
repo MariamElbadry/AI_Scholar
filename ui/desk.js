@@ -58,7 +58,6 @@ let findHits = [];
 let findIndex = -1;
 let lastRenderedDay = null;
 const messageSources = new WeakMap();
-const samples = [...sources.querySelectorAll("article")];
 let showing = null;
 
 function latestReferences() {
@@ -829,6 +828,8 @@ function showView(view) {
   const isChat = view === "chat";
   chat.hidden = !isChat;
   report.hidden = isChat;
+  sourceToggle.hidden = !isChat;
+  findToggle.hidden = !isChat;
   get("view-label").textContent = isChat ? "Research chat" : "Evidence brief";
   for (const tab of tabs) {
     tab.setAttribute("aria-pressed", String(tab.dataset.view === view));
