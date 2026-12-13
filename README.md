@@ -14,7 +14,7 @@ When startup finishes, open [Research chat](http://127.0.0.1:8000/ui/) and regis
 
 ### What setup does
 
-1. Creates or reuses `$HOME\.venvs\ai-scholar-accounts`, checks Python 3.12 and FTS5, and installs `requirements-accounts.txt` there. Ignore the repository's tracked `.venv`.
+1. Creates or reuses `$HOME\.venvs\ai-scholar-accounts`, checks Python 3.12 and FTS5, and installs `requirements-accounts.txt` there. Do not use or commit a repo-local `.venv`.
 2. Downloads the team collection from Google Drive into `data/chunks/chunks.jsonl` if missing. Setup checks the SHA-256 of both downloads and existing files. A mismatch stops setup without replacing your copy.
 3. Checks Ollama on this computer and pulls `qwen3:4b-instruct` if missing. Allow several GB for the first model download.
 4. Builds or reuses `knowledge_base/chat-fts-v1.sqlite3` for 120,245 passages and starts the authenticated app on loopback. No PDF processing or corpus embedding is required.
@@ -35,6 +35,8 @@ For an explicitly configured FAISS index, use the manual command below from a pr
 ```powershell
 & "$HOME\.venvs\ai-scholar-accounts\Scripts\python.exe" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
+
+By default the local search requires a relevance score of at least `0.55`. The score is a search heuristic, not confidence that a passage supports a claim. `AI_SCHOLAR_LOCAL_MIN_RELEVANCE` can override it with a value in `(0, 1]`. Tune it with labelled queries against the team collection and any optional embedding model before deployment. Short excerpts under 40 characters are excluded at retrieval time; the verified corpus and its row order are unchanged. The current corpus covers 5,318 papers.
 
 The standalone `scripts/serve_chat.py` preview has no accounts or persistent chat history.
 
