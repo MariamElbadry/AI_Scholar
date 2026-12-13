@@ -1,6 +1,9 @@
 import asyncio
+import json
+import re
+import unicodedata
 from datetime import datetime, timezone
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 
 from sqlalchemy.orm import Session
 
@@ -78,7 +81,7 @@ async def _refine_title_background(
         title = await generate_conversation_title(first_message)
         if not title:
             return
-        conversation = get_conversation(db, conversation_id)
+        conversation = db.get(Conversation, conversation_id)
         # Only overwrite if the user hasn't manually renamed it
         if conversation is not None and conversation.title == expected_fallback_title:
             conversation.title = title
@@ -90,26 +93,30 @@ async def _refine_title_background(
         db.close()
 
 
-def create_conversation(db: Session, title: str = "New Chat"):
-    conversation = Conversation(title=title)
+def create_conversation(db: Session, user_id: str, title: str = "New Chat"):
+    conversation = Conversation(title=title, user_id=user_id)
     db.add(conversation)
     db.commit()
     db.refresh(conversation)
     return conversation
 
 
-def get_all_conversations(db: Session):
+def get_all_conversations(db: Session, user_id: str):
     return (
         db.query(Conversation)
+        .filter(Conversation.user_id == user_id)
         .order_by(Conversation.updated_at.desc())
         .all()
     )
 
 
-def get_conversation(db: Session, conversation_id: str):
+def get_conversation(db: Session, conversation_id: str, user_id: str):
     return (
         db.query(Conversation)
-        .filter(Conversation.id == conversation_id)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+        )
         .first()
     )
 
@@ -118,8 +125,9 @@ def rename_conversation(
     db: Session,
     conversation_id: str,
     new_title: str,
+    user_id: str,
 ):
-    conversation = get_conversation(db, conversation_id)
+    conversation = get_conversation(db, conversation_id, user_id)
     if conversation is None:
         return None
 
@@ -130,8 +138,8 @@ def rename_conversation(
     return conversation
 
 
-def delete_conversation(db: Session, conversation_id: str):
-    conversation = get_conversation(db, conversation_id)
+def delete_conversation(db: Session, conversation_id: str, user_id: str):
+    conversation = get_conversation(db, conversation_id, user_id)
     if conversation is None:
         return False
 
@@ -171,8 +179,9 @@ async def send_message(
     db: Session,
     conversation_id: str,
     content: str,
+    user_id: str,
 ):
-    conversation = get_conversation(db, conversation_id)
+    conversation = get_conversation(db, conversation_id, user_id)
     if conversation is None:
         return None
 
@@ -224,6 +233,8 @@ async def send_message(
             conversation_id=conversation_id,
             role="assistant",
             content=answer,
+            sources=json.dumps(sources, ensure_ascii=False) if sources else None,
+            route_outcome=decision.outcome,
         )
         db.add(assistant_message)
         conversation.updated_at = datetime.now(timezone.utc)
@@ -260,9 +271,10 @@ async def send_message_stream(
     db: Session,
     conversation_id: str,
     content: str,
+    user_id: str,
 ) -> AsyncGenerator[tuple[str, dict], None]:
     """Save user message, stream assistant tokens, persist answer and title."""
-    conversation = get_conversation(db, conversation_id)
+    conversation = get_conversation(db, conversation_id, user_id)
     if conversation is None:
         yield ("error", {"message": "Conversation not found", "status": 404})
         return
@@ -331,6 +343,8 @@ async def send_message_stream(
             conversation_id=conversation_id,
             role="assistant",
             content=full_answer,
+            sources=json.dumps(sources, ensure_ascii=False) if sources else None,
+            route_outcome=decision.outcome,
         )
         db.add(assistant_message)
         conversation.updated_at = datetime.now(timezone.utc)
@@ -367,3 +381,107 @@ async def send_message_stream(
             "sources": sources,
         },
     )
+
+
+# =========================
+# Search
+# =========================
+
+_ARABIC_DIACRITICS = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+_ARABIC_LETTER_MAP = str.maketrans({
+    "أ": "ا",
+    "إ": "ا",
+    "آ": "ا",
+    "ٱ": "ا",
+    "ة": "ه",
+    "ى": "ي",
+})
+
+
+def normalize_search_text(text: str) -> str:
+    # e.g. "اللهجه" should match "اللهجة"
+    text = unicodedata.normalize("NFKC", text or "").lower()
+    text = _ARABIC_DIACRITICS.sub("", text)
+    return text.translate(_ARABIC_LETTER_MAP)
+
+
+def _normalize_with_map(text: str) -> tuple[str, list[int]]:
+    # Keep the original index of every normalized character
+    chars: list[str] = []
+    index_map: list[int] = []
+    for idx, char in enumerate(text):
+        norm = normalize_search_text(char)
+        for out in norm:
+            chars.append(out)
+            index_map.append(idx)
+    return "".join(chars), index_map
+
+
+def _make_snippet(text: str, query_norm: str, radius: int = 70) -> Optional[str]:
+    norm, index_map = _normalize_with_map(text)
+    pos = norm.find(query_norm)
+    if pos < 0:
+        return None
+    start = index_map[pos]
+    end = index_map[pos + len(query_norm) - 1] + 1
+    left = max(0, start - radius)
+    right = min(len(text), end + radius)
+    snippet = " ".join(text[left:right].split())
+    snippet = re.sub(r"\*\*|__|`|(^|\s)#{1,6}\s", lambda m: m.group(1) or "", snippet)
+    return ("…" if left > 0 else "") + snippet + ("…" if right < len(text) else "")
+
+
+def search_conversations(
+    db: Session,
+    user_id: str,
+    query: str,
+    limit: int = 30,
+    matches_per_chat: int = 3,
+) -> list[dict]:
+    query_norm = normalize_search_text(" ".join(query.split()))
+    if not query_norm:
+        return []
+
+    conversations = get_all_conversations(db, user_id)
+    if not conversations:
+        return []
+    by_id = {conversation.id: conversation for conversation in conversations}
+
+    messages = (
+        db.query(Message)
+        .filter(Message.conversation_id.in_(list(by_id)))
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .all()
+    )
+
+    found: dict[str, list[dict]] = {}
+    counts: dict[str, int] = {}
+    for message in messages:
+        if query_norm not in normalize_search_text(message.content):
+            continue
+        counts[message.conversation_id] = counts.get(message.conversation_id, 0) + 1
+        bucket = found.setdefault(message.conversation_id, [])
+        if len(bucket) < matches_per_chat:
+            bucket.append({
+                "message_id": message.id,
+                "role": message.role,
+                "snippet": _make_snippet(message.content, query_norm) or "",
+                "created_at": message.created_at,
+            })
+
+    results = []
+    for conversation in conversations:
+        title_match = query_norm in normalize_search_text(conversation.title)
+        if not title_match and conversation.id not in found:
+            continue
+        results.append({
+            "id": conversation.id,
+            "title": conversation.title,
+            "updated_at": conversation.updated_at,
+            "title_match": title_match,
+            "match_count": counts.get(conversation.id, 0),
+            "matches": found.get(conversation.id, []),
+        })
+        if len(results) >= limit:
+            break
+    return results
