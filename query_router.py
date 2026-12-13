@@ -338,6 +338,9 @@ class KnowledgeBaseRetriever:
         return results
 
 
+WEB_SEARCH_BACKENDS = ("auto", "bing", "duckduckgo", "brave")
+
+
 def free_web_search(query: str, max_results: int = 4) -> List[WebSearchResult]:
     """Perform a free web search using DuckDuckGo (`ddgs`) without paid API keys.
 
@@ -347,26 +350,27 @@ def free_web_search(query: str, max_results: int = 4) -> List[WebSearchResult]:
         return []
 
     results: List[WebSearchResult] = []
-    try:
-        with DDGS() as ddgs:
-            raw_items = ddgs.text(query.strip(), max_results=max_results)
-            if raw_items:
-                for item in raw_items:
-                    title = str(item.get("title") or "Untitled result").strip()
-                    url = str(item.get("href") or "").strip()
-                    snippet = str(item.get("body") or "").strip()
-                    if title or snippet:
-                        results.append(
-                            WebSearchResult(
-                                title=title,
-                                url=url,
-                                snippet=snippet,
-                            )
-                        )
-    except Exception as exc:
-        logger.warning("Web search warning: %s", exc)
-        return []
+    raw_items = []
+    # Free search engines often refuse bursts of queries, so try several before giving up.
+    for backend in WEB_SEARCH_BACKENDS:
+        try:
+            with DDGS() as ddgs:
+                raw_items = ddgs.text(query.strip(), max_results=max_results, backend=backend)
+        except Exception as exc:
+            logger.warning("Web search warning (%s): %s", backend, exc)
+            raw_items = []
+        if raw_items:
+            break
 
+    for item in raw_items or []:
+        title = str(item.get("title") or "Untitled result").strip()
+        url = str(item.get("href") or "").strip()
+        snippet = str(item.get("body") or "").strip()
+        # Some search backends return relative redirect links; skip them.
+        if url and not url.startswith(("http://", "https://")):
+            continue
+        if title or snippet:
+            results.append(WebSearchResult(title=title, url=url, snippet=snippet))
     return results
 
 

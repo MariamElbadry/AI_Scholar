@@ -6,10 +6,12 @@ import asyncio
 import json
 import logging
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
+from backend.services import semantic_scope
 from backend.services.qwen_service import generate_response
 from scripts import retrieval
 from query_router import (
@@ -28,6 +30,12 @@ from query_router import (
 RAG_INDEX_PATH = os.getenv("AI_SCHOLAR_FAISS_INDEX", "")
 RAG_CHUNKS_PATH = os.getenv("AI_SCHOLAR_CHUNKS_PATH", "")
 RAG_SCORE_THRESHOLD = float(os.getenv("AI_SCHOLAR_KB_THRESHOLD", "0.55"))
+# Reranker relevance (0 to 1) above which a local paper excerpt counts as a match.
+RERANK_THRESHOLD = float(os.getenv("AI_SCHOLAR_RERANK_THRESHOLD", "0.7"))
+ENABLE_WEB_SEARCH = os.getenv("AI_SCHOLAR_ENABLE_WEB_SEARCH", "true").strip().lower() in {
+    "1", "true", "yes",
+}
+ARABIC = re.compile(r"[؀-ۿ]")
 
 
 
@@ -53,7 +61,8 @@ class LocalPapers:
                     chunk_id=item["chunk_id"], paper_id=item["source_id"],
                     title=item["title"], section_path=item.get("section") or "",
                     page=item.get("page_start") or item.get("page"), text=text,
-                    # Relevance, not rank: the router compares it to the floor.
+                    # Relevance, not rank: reranker score when enabled, else the
+                    # keyword coverage / BGE-M3 heuristic. The router compares it to the floor.
                     score=item["relevance"],
                     metadata={k: item.get(k) for k in (
                         "publication_year", "page_start", "page_end", "source_url", "doi"
@@ -186,6 +195,8 @@ async def resolve_route(
 ) -> RouteDecision:
     """Run scope check (with Qwen gate for ambiguous queries) and route the query."""
     scope = check_scope(question)
+    if scope.is_ambiguous and await asyncio.to_thread(semantic_scope.clearly_in_scope, question):
+        scope = ScopeResult(in_scope=True, reason="Matched research scope by meaning (BGE-M3)")
     if scope.is_ambiguous:
         try:
             scope = await classify_scope_with_qwen(question, recent_messages=recent_messages)
@@ -198,28 +209,65 @@ async def resolve_route(
                 reply_text=model_unavailable_reply(question),
             )
 
+    if not scope.in_scope:
+        # Only AI research questions are searched or answered.
+        return await asyncio.to_thread(route_query, question, scope_override=scope)
+
+    search_text = question
+    if ARABIC.search(question):
+        search_text = await translate_to_english(question)
     try:
         retriever = get_rag_retriever()
-        return await asyncio.to_thread(
+        if not isinstance(retriever, LocalPapers):
+            threshold = RAG_SCORE_THRESHOLD
+        elif retrieval.reranker_enabled():
+            # The reranker scores how well each passage answers the question (0 to 1).
+            threshold = RERANK_THRESHOLD
+        else:
+            # Keyword coverage or BGE-M3 cosine similarity (0 to 1).
+            threshold = retrieval.local_min_relevance()
+        decision = await asyncio.to_thread(
             route_query,
-            question,
+            search_text,
             retriever=retriever,
-            # Local passages carry a 0-1 relevance score; the FAISS index carries
-            # cosine similarity. Each gets its own floor.
-            kb_score_threshold=(
-                retrieval.local_min_relevance() if isinstance(retriever, LocalPapers)
-                else RAG_SCORE_THRESHOLD
-            ),
-            enable_web_search=False,
-            allow_llm_fallback_without_kb=False,
+            kb_score_threshold=threshold,
+            enable_web_search=ENABLE_WEB_SEARCH,
+            allow_llm_fallback_without_kb=True,
             scope_override=scope,
         )
     except Exception:
         logging.exception("Paper retrieval failed")
-        return RouteDecision(
-            outcome="insufficient_evidence", scope=scope, reason="Retrieval unavailable",
-            reply_text=retrieval_failed_reply(question),
+        decision = RouteDecision(outcome="insufficient_evidence", scope=scope,
+                                 reason="Retrieval unavailable")
+    if decision.outcome == "insufficient_evidence":
+        # An AI question with no matching papers or web results still gets an answer.
+        decision = replace(decision, outcome="llm_direct", kb_chunks=[], web_results=[],
+                           reply_text=None,
+                           reason=decision.reason + "; answering from general knowledge")
+    return decision
+
+
+async def translate_to_english(question: str) -> str:
+    """Translate an Arabic question so English papers and the threshold match it."""
+    prompt = ("Translate this question into English as an AI research search query. "
+              "Use the standard English research term for each technical phrase, for example "
+              "الكيانات المسماة = named entities, التعرف على الكيانات المسماة = named entity recognition, "
+              "تحليل المشاعر = sentiment analysis, الترجمة الآلية = machine translation, "
+              "اللهجات = dialects, التعلم العميق = deep learning. "
+              "Reply with the English question only.\n\n" + question)
+    try:
+        answer = await generate_response(
+            messages=[{"role": "user", "content": prompt}],
+            system_prompt="You translate research questions into English.",
+            options={"temperature": 0.0, "num_predict": 96},
         )
+    except Exception:
+        logging.exception("Question translation failed")
+        return question
+    english = answer.strip().strip('"').splitlines()[0].strip() if answer.strip() else ""
+    if not english or ARABIC.search(english):
+        return question
+    return english
 
 
 def build_routed_system_prompt(base_prompt: str, decision: RouteDecision) -> str:
@@ -256,6 +304,17 @@ def build_routed_system_prompt(base_prompt: str, decision: RouteDecision) -> str
             "Clearly note that these findings come from external web search rather than the local paper collection, "
             "cite sources using [1], [2], etc., and do not fabricate unsupported details.\n\n"
             f"Web Search Results:\n{web_block}"
+        )
+
+    if decision.outcome == "llm_direct":
+        return (
+            f"{base_prompt.strip()}\n\n"
+            "The user's question is an in-scope AI research question. No matching papers in the "
+            "AI Scholar collection and no web results were found for it. Do not refuse and do not "
+            "say the question is out of scope, even if earlier replies in this chat did. Answer it "
+            "helpfully from general AI knowledge, in the user's language. Start with one short "
+            "sentence noting that this answer is from general knowledge, not the AI Scholar paper "
+            "collection. Do not cite sources or invent references."
         )
 
     return base_prompt
