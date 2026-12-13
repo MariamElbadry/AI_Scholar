@@ -5,25 +5,75 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI Scholar — Research chat</title>
 <link rel="stylesheet" href="desk.css">
+<link rel="stylesheet" href="passages.css">
+<script src="passages.js" defer></script>
 <script src="desk.js" defer></script>
 </head>
 <body>
+<div class="auth-screen" id="auth-screen" hidden>
+  <form class="auth-card" id="auth-form" novalidate>
+    <div class="auth-brand"><span class="brand-mark" aria-hidden="true">▤</span> AI Scholar</div>
+    <h1 id="auth-title">Welcome back</h1>
+    <p class="auth-subtitle" id="auth-subtitle">Log in to see your research chats.</p>
+    <label for="auth-username">Username</label>
+    <input id="auth-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+    <label for="auth-password">Password</label>
+    <input id="auth-password" name="password" type="password" autocomplete="current-password" minlength="6" maxlength="72" required>
+    <p class="auth-hint" id="auth-hint" hidden>3–32 characters: letters, digits, dot, dash or underscore. Password: at least 6 characters.</p>
+    <p class="auth-error" id="auth-error" role="alert" hidden></p>
+    <button type="submit" class="auth-submit" id="auth-submit">Log in</button>
+    <p class="auth-switch"><span id="auth-switch-text">New to AI Scholar?</span> <button type="button" id="auth-switch">Create an account</button></p>
+  </form>
+</div>
+
 <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
-  <a class="brand" href="./index.html"><span class="brand-mark" aria-hidden="true">▤</span> AI Scholar</a>
+  <a class="brand" href="./index.html" id="brand-link"><span class="brand-mark" aria-hidden="true">▤</span> AI Scholar</a>
   <button class="new-chat" type="button"><span aria-hidden="true">＋</span> New chat</button>
+
   <nav aria-label="Research tools">
     <button class="nav-item" type="button" data-view="chat" aria-pressed="true">Research chat</button>
     <button class="nav-item" type="button" data-view="report" aria-pressed="false">Evidence brief</button>
   </nav>
-  <div class="sidebar-note"><span aria-hidden="true">◉</span> Local library</div>
+
+  <div class="chat-history">
+    <div class="chat-search">
+      <label class="sr-only" for="chat-search">Search your chats</label>
+      <span class="chat-search-icon" aria-hidden="true">⌕</span>
+      <input type="search" id="chat-search" dir="auto" placeholder="Search chats…" autocomplete="off" spellcheck="false">
+    </div>
+    <h3 id="chat-history-title">Your chats</h3>
+    <div id="chat-list" class="chat-list" aria-labelledby="chat-history-title">
+      <!-- Conversations will be loaded from the backend -->
+    </div>
+  </div>
+
+  <div class="sidebar-note"><span aria-hidden="true">◉</span> Research library</div>
+  <div class="sidebar-user">
+    <span class="user-avatar" id="user-avatar" aria-hidden="true"></span>
+    <span class="user-name" id="user-name"></span>
+    <button type="button" id="logout-btn" class="logout-btn">Log out</button>
+  </div>
 </aside>
+
 <main class="main">
   <header class="top">
     <button type="button" id="nav-toggle" aria-controls="sidebar" aria-expanded="false" aria-label="Toggle navigation">☰</button>
     <span id="view-label">Research chat</span>
+    <div class="top-actions">
+    <button type="button" id="find-toggle" aria-controls="find-bar" aria-expanded="false" title="Find in this chat"><span aria-hidden="true">⌕</span> Find</button>
     <button type="button" id="sources-toggle" aria-controls="sources" aria-expanded="false"><span aria-hidden="true">▤</span> Sources</button>
+    </div>
   </header>
+
   <section class="workspace" id="chat" aria-label="Chat">
+    <div class="find-bar" id="find-bar" role="search" hidden>
+      <label class="sr-only" for="find-input">Find in this chat</label>
+      <input type="search" id="find-input" dir="auto" placeholder="Find in this chat…" autocomplete="off" spellcheck="false">
+      <span class="find-count" id="find-count" aria-live="polite"></span>
+      <button type="button" id="find-prev" aria-label="Previous match" title="Previous (Shift+Enter)">↑</button>
+      <button type="button" id="find-next" aria-label="Next match" title="Next (Enter)">↓</button>
+      <button type="button" id="find-close" aria-label="Close find" title="Close (Esc)">×</button>
+    </div>
     <div class="scroll" id="chat-scroll">
       <div class="welcome" id="welcome">
         <div class="papers" aria-hidden="true">
@@ -41,13 +91,18 @@
       </div>
       <div id="messages" class="messages" role="log" aria-label="Conversation"></div>
     </div>
+
     <form id="composer">
       <label class="sr-only" for="prompt">Research question</label>
-      <div class="compose-box"><input id="prompt" maxlength="4000" aria-describedby="research-scope" placeholder="Ask a research question…" required autocomplete="off"><button type="submit" aria-label="Send question">↑</button></div>
+      <div class="compose-box">
+        <textarea id="prompt" rows="1" maxlength="4000" aria-describedby="research-scope" placeholder="Ask a research question…" required></textarea>
+        <button id="send-btn" type="submit" aria-label="Send question">↑</button>
+      </div>
       <p class="research-scope" id="research-scope"><strong>AI research only</strong><span>More fields coming later.</span></p>
       <p>Check important details in the original papers.</p>
     </form>
   </section>
+
   <section id="report" class="report" hidden>
     <h1>Evidence brief</h1>
     <p class="subtitle">AI-assisted learning · Sample report</p>
@@ -57,6 +112,7 @@
     <p>Longitudinal studies across multiple institutions could test whether gains persist and generalize. <button class="citation" type="button" data-source="2" aria-label="Show source 2">2</button></p>
   </section>
 </main>
+
 <aside id="sources" class="sources" aria-labelledby="sources-title" tabindex="-1" hidden>
   <div class="sources-head"><h2 id="sources-title">Sample sources</h2><button type="button" id="close-sources" aria-label="Close sources">×</button></div>
   <article id="source-1" tabindex="-1"><span class="citation">1</span><h3>Measuring learning beyond the intervention</h3><p>Outcomes were measured shortly after the intervention, with limited follow-up.</p><small>Limitations · Page 12</small></article>

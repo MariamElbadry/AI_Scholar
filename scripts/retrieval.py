@@ -82,6 +82,7 @@ def dense(question, model, count):
 def search(question):
     tokens = list(dict.fromkeys(t for t in re.findall(r"[^\W_]+", question.lower())
                                 if len(t) > 1 and t not in STOP))[:24]
+    KB.mkdir(parents=True, exist_ok=True)
     with LOCK, closing(sqlite3.connect(CACHE)) as db:
         count = prepare(db)
         rankings = []
@@ -117,7 +118,8 @@ def search(question):
                 title = (item.get("title") or "").strip()
                 if not title or title in (paper, item["chunk_id"]):
                     title = "Untitled paper"
-                source.update(title=title[:220],
+                source.update(chunk_id=item["chunk_id"], source_id=paper, rank_score=scores[key],
+                              title=title[:220],
                               text=item["text"].strip()[:1100], number=len(results)+1)
                 results.append(source)
                 if len(results) == 5:

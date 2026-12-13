@@ -4,6 +4,22 @@ AI Scholar is a research assistance prototype under development. It aims to help
 
 Researchers will be able to ask questions such as “What are the latest developments in this field?”, “How do these methods compare?”, and “Which datasets did these studies use?”. The planned retrieval-augmented generation (RAG) workflow will retrieve evidence from the stored collection and generate an answer with citations.
 
+## Start research chat with accounts
+
+Use Python 3.12 with SQLite FTS5. Start Ollama with the local model `qwen3:4b-instruct` available. Run these PowerShell commands from the repository root. Skip the first two commands if you already have the account environment.
+
+```powershell
+python -m venv "$HOME\.venvs\ai-scholar-accounts"
+& "$HOME\.venvs\ai-scholar-accounts\Scripts\python.exe" -m pip install -r requirements-accounts.txt
+& "$HOME\.venvs\ai-scholar-accounts\Scripts\python.exe" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+Open [Research chat](http://127.0.0.1:8000/ui/) and register or sign in. All accounts can search the shared research papers. Conversations and their saved passages belong to the signed-in account. Keep the server on loopback and protect the local database and signing key. The first registration inherits any pre-account chats.
+
+Place the collection at `data/chunks/chunks.jsonl` under the repository root. The first search builds or reuses `knowledge_base/chat-fts-v1.sqlite3`. Only paper text and titles enter that index. The account service uses a registered retriever or explicitly configured FAISS index in preference to this collection. It does not fall back to web search or an unsupported model answer. Check claims against the linked passages. Citation checks verify numbers, not scientific accuracy.
+
+Set `AI_SCHOLAR_MODEL` to override the Ollama chat model. Keep `SCHOLAR_EMBED_MODEL` unset for keyword search unless the original embedding model and row order are confirmed. Vector search also needs NumPy. The standalone `scripts/serve_chat.py` preview has no accounts or persistent chat history.
+
 ## Project status
 
 The OpenAlex collector produces research metadata for AI papers published in 2025 and 2026. The prototype also includes scripts for full-text acquisition, parsing, chunking, and search.
@@ -103,6 +119,25 @@ Each line of `data/candidates.jsonl` contains one JSON record.
 | `topic_ids`, `retrieval_matches`, `first_collected_at` | OpenAlex topic IDs, first matching research area and query, and initial collection time |
 
 Some records lack abstracts, DOIs, or usable full-text links. Exact identifier matching may leave preprint and publication records that need later version reconciliation. Reviews can provide context, while experimental claims need evidence from the studies reporting those experiments.
+
+## User accounts and chat history
+
+The chat app (`backend/` + `ui/`) requires an account. Each user sees only their own chats.
+
+- **Sign up / log in** with a username and password. Passwords are stored as bcrypt hashes. After login, the browser keeps a signed token (JWT, valid for 7 days) and sends it with every request.
+- **History**: chats and messages are saved in the database with their dates. The sidebar groups chats by last activity (Today, Yesterday, Previous 7 days, Previous 30 days, then by month). Each answer keeps its sources, so an old chat reopens with its citations.
+- **Search**: the sidebar box searches chat titles and message text across all of your chats. Clicking a result opens the chat at that message. **Find** (or Ctrl+F) searches inside the open chat. Search ignores letter case, Arabic diacritics and the variants أ/إ/آ/ا, ة/ه and ى/ي.
+- **Existing chats**: the first account created becomes the admin and receives the chats that existed before accounts were added. The admin cannot see other users' chats.
+
+Optional environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AI_SCHOLAR_JWT_SECRET` | generated once into `backend/data/jwt_secret.txt` | Token signing secret. Set it explicitly on a shared server and keep it private. |
+| `AI_SCHOLAR_TOKEN_DAYS` | `7` | Login lifetime in days |
+| `AI_SCHOLAR_DATABASE_URL` | `sqlite:///./backend/data/ai_scholar.db` | Chat database (any SQLAlchemy URL) |
+
+Run the tests with `python -m pytest tests -q`. They use temporary databases, sample papers and simulated model answers.
 
 ## Roadmap
 

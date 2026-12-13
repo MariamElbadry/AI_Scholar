@@ -11,10 +11,12 @@ from retrieval import search
 
 UI = Path(__file__).resolve().parents[1] / "ui"
 STATIC = {
-    "/": ("index.html", "text/html"),
-    "/index.html": ("index.html", "text/html"),
-    "/desk.css": ("desk.css", "text/css"),
-    "/desk.js": ("desk.js", "text/javascript"),
+    "/": ("local.html", "text/html"),
+    "/index.html": ("local.html", "text/html"),
+    "/local.css": ("local.css", "text/css"),
+    "/passages.css": ("passages.css", "text/css"),
+    "/passages.js": ("passages.js", "text/javascript"),
+    "/local.js": ("local.js", "text/javascript"),
 }
 RECENT_TURNS = 4
 RECENT_CHAR_BUDGET = 6_000
@@ -167,6 +169,9 @@ class Handler(BaseHTTPRequestHandler):
             if history and re.search(r"\b(it|they|those|these|their|them|this)\b", query, re.I):
                 query += " " + history[-1]["question"][:300]
             sources, _ = search(query)
+            for item in sources:
+                for field in ("chunk_id", "source_id", "rank_score"):
+                    item.pop(field, None)
             stage = "history"
             if history:
                 self.emit("status", text="Reviewing our conversation…")

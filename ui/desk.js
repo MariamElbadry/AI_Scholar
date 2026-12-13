@@ -1,195 +1,824 @@
 const get = (id) => document.getElementById(id);
+
+const API_BASE_URL =
+  window.location.protocol.startsWith("http") && window.location.port === "8000"
+    ? window.location.origin
+    : "http://127.0.0.1:8000";
+
+const ACTIVE_CHAT_KEY = "ai_scholar_active_chat";
+
+const chatList = get("chat-list");
 const chat = get("chat");
 const report = get("report");
-const prompt = get("prompt");
-const messages = get("messages");
+const promptInput = get("prompt");
+const messagesEl = get("messages");
 const welcome = get("welcome");
+const chatScroll = get("chat-scroll");
 const sidebar = get("sidebar");
 const navToggle = get("nav-toggle");
 const sourceToggle = get("sources-toggle");
 const sources = get("sources");
 const tabs = document.querySelectorAll("[data-view]");
+const composer = get("composer");
+const sendButton = get("send-btn");
+const mainEl = document.querySelector(".main");
+
+// Accounts
+const TOKEN_KEY = "ai_scholar_token";
+const USER_KEY = "ai_scholar_user";
+const authScreen = get("auth-screen");
+const authForm = get("auth-form");
+const authUsername = get("auth-username");
+const authPassword = get("auth-password");
+const authError = get("auth-error");
+const authSubmit = get("auth-submit");
+const authSwitch = get("auth-switch");
+
+// Chat search (sidebar) and find in chat
+const chatSearchInput = get("chat-search");
+const chatHistoryTitle = get("chat-history-title");
+const findBar = get("find-bar");
+const findInput = get("find-input");
+const findCount = get("find-count");
+const findToggle = get("find-toggle");
+
+let currentConversationId = null;
 let sourceTrigger = sourceToggle;
-const sendButton = get("composer").querySelector("[type=submit]");
-let pending = null;
-let history = [];
-let summary = "";
+const activeStreams = new Map();
+
+let authToken = localStorage.getItem(TOKEN_KEY);
+let currentUser = readStoredUser();
+let authMode = "login";
+let conversationsCache = [];
+let searchQuery = "";
+let searchTimer = null;
+let searchRequestId = 0;
+let findTimer = null;
+let findHits = [];
+let findIndex = -1;
+let lastRenderedDay = null;
+const messageSources = new WeakMap();
 const samples = [...sources.querySelectorAll("article")];
-let selected = references("", []);
-let showing = selected;
+let showing = null;
 
-function references(text, papers, complete = false) {
-  const numbers = new Set(Array.from(text.matchAll(/\[(\d+)\]/g), match => Number(match[1])));
-  const evidence = new Map(papers.map(paper => [paper.number, paper]));
-  const cited = Array.from(numbers, number => evidence.get(number)).filter(Boolean);
-  const display = new Map(cited.map((paper, index) => [paper.number, index + 1]));
-  const related = complete && !cited.length && papers.length > 0;
-  return {
-    items: related ? papers : cited,
-    display,
-    title: related ? "Related research" : "Sources",
-    label: related ? "View related research" : cited.length ? "View sources (" + cited.length + ")" : "",
-    related,
+function latestReferences() {
+  const last = messagesEl.querySelectorAll(".message.assistant");
+  const latest = last[last.length - 1];
+  return latest ? messageSources.get(latest) || references("", []) : references("", []);
+}
+
+function readStoredUser() {
+  try {
+    return JSON.parse(localStorage.getItem(USER_KEY) || "null");
+  } catch {
+    return null;
+  }
+}
+
+const timeFormat = new Intl.DateTimeFormat("en", { hour: "numeric", minute: "2-digit" });
+const dateFormat = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric" });
+const monthFormat = new Intl.DateTimeFormat("en", { month: "long", year: "numeric" });
+
+function toDate(value) {
+  const date = value ? new Date(value) : new Date();
+  return Number.isNaN(date.getTime()) ? new Date() : date;
+}
+
+function daysAgo(date) {
+  const today = new Date();
+  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const startOfDate = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  return Math.round((startOfToday - startOfDate) / 86400000);
+}
+
+function dayLabel(date) {
+  const diff = daysAgo(date);
+  if (diff <= 0) return "Today";
+  if (diff === 1) return "Yesterday";
+  return dateFormat.format(date);
+}
+
+function dateGroupLabel(value) {
+  const date = toDate(value);
+  const diff = daysAgo(date);
+  if (diff < 2) return dayLabel(date);
+  if (diff < 7) return "Previous 7 days";
+  if (diff < 30) return "Previous 30 days";
+  return monthFormat.format(date);
+}
+
+function shortWhen(value) {
+  const date = toDate(value);
+  return daysAgo(date) <= 0 ? timeFormat.format(date) : dayLabel(date);
+}
+
+function createTimeElement(value) {
+  const time = document.createElement("time");
+  time.className = "message-time";
+  setTimeText(time, value);
+  return time;
+}
+
+function setTimeText(time, value) {
+  const date = toDate(value);
+  time.dateTime = date.toISOString();
+  time.title = date.toLocaleString("en");
+  time.textContent = timeFormat.format(date);
+}
+
+function setMessageTime(messageEl, value) {
+  const time = messageEl.querySelector(".message-time");
+  if (time) setTimeText(time, value);
+}
+
+function maybeAppendDaySeparator(value) {
+  const date = toDate(value);
+  const key = date.toDateString();
+  if (key === lastRenderedDay) return;
+  lastRenderedDay = key;
+  const separator = document.createElement("div");
+  separator.className = "day-separator";
+  separator.setAttribute("role", "separator");
+  const label = document.createElement("span");
+  label.textContent = dayLabel(date);
+  separator.append(label);
+  messagesEl.append(separator);
+}
+
+// Same normalization as the backend search
+const ARABIC_DIACRITICS = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]/g;
+const ARABIC_LETTER_MAP = {
+  "\u0623": "\u0627",
+  "\u0625": "\u0627",
+  "\u0622": "\u0627",
+  "\u0671": "\u0627",
+  "\u0629": "\u0647",
+  "\u0649": "\u064A",
+};
+
+function normalizeChar(char) {
+  let out = char.normalize("NFKC").toLowerCase().replace(ARABIC_DIACRITICS, "");
+  out = out.replace(/\s/g, " ");
+  let mapped = "";
+  for (const c of out) mapped += ARABIC_LETTER_MAP[c] || c;
+  return mapped;
+}
+
+function normalizeWithMap(text) {
+  let out = "";
+  const map = [];
+  for (let i = 0; i < text.length; i++) {
+    const normalized = normalizeChar(text[i]);
+    for (let j = 0; j < normalized.length; j++) {
+      out += normalized[j];
+      map.push(i);
+    }
+  }
+  return { out, map };
+}
+
+function normalizeQuery(query) {
+  return normalizeWithMap(query.trim().replace(/\s+/g, " ")).out;
+}
+
+function findRanges(text, normalizedQuery) {
+  const ranges = [];
+  if (!normalizedQuery) return ranges;
+  const { out, map } = normalizeWithMap(text);
+  let from = 0;
+  let pos;
+  while ((pos = out.indexOf(normalizedQuery, from)) !== -1) {
+    ranges.push([map[pos], map[pos + normalizedQuery.length - 1] + 1]);
+    from = pos + normalizedQuery.length;
+  }
+  return ranges;
+}
+
+function setHighlightedText(element, text, query) {
+  element.replaceChildren();
+  const ranges = findRanges(text, normalizeQuery(query || ""));
+  let last = 0;
+  for (const [start, end] of ranges) {
+    if (start > last) element.append(text.slice(last, start));
+    const mark = document.createElement("mark");
+    mark.textContent = text.slice(start, end);
+    element.append(mark);
+    last = end;
+  }
+  if (last < text.length) element.append(text.slice(last));
+}
+
+function saveActiveConversationId(id) {
+  currentConversationId = id || null;
+  if (currentConversationId) {
+    sessionStorage.setItem(ACTIVE_CHAT_KEY, currentConversationId);
+    const targetHash = `#chat=${encodeURIComponent(currentConversationId)}`;
+    if (window.location.hash !== targetHash) {
+      history.replaceState(null, "", targetHash);
+    }
+  } else {
+    sessionStorage.removeItem(ACTIVE_CHAT_KEY);
+    if (window.location.hash) {
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  }
+}
+
+function getSavedConversationId() {
+  const hashMatch = window.location.hash.match(/^#chat=([^&]+)/);
+  if (hashMatch && hashMatch[1]) {
+    return decodeURIComponent(hashMatch[1]);
+  }
+  return sessionStorage.getItem(ACTIVE_CHAT_KEY);
+}
+
+function escapeHtml(text) {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatInlineMarkdown(text) {
+  let formatted = escapeHtml(text);
+  // Inline code
+  formatted = formatted.replace(/`([^`]+)`/g, "<code>$1</code>");
+  // Bold
+  formatted = formatted.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  // Italic
+  formatted = formatted.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>");
+  // Links [label](https://...)
+  formatted = formatted.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+  );
+  return formatted;
+}
+
+function renderMarkdown(rawText) {
+  if (!rawText) return "";
+
+  const codeBlocks = [];
+  const textWithPlaceholders = rawText.replace(
+    /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g,
+    (_, lang, code) => {
+      const idx = codeBlocks.length;
+      const langClass = lang ? ` class="language-${escapeHtml(lang)}"` : "";
+      codeBlocks.push(`<pre><code${langClass}>${escapeHtml(code.trimEnd())}</code></pre>`);
+      return `\n@@CODEBLOCK_${idx}@@\n`;
+    }
+  );
+
+  const lines = textWithPlaceholders.split(/\r?\n/);
+  const html = [];
+  let inUl = false;
+  let inOl = false;
+
+  const closeLists = () => {
+    if (inUl) {
+      html.push("</ul>");
+      inUl = false;
+    }
+    if (inOl) {
+      html.push("</ol>");
+      inOl = false;
+    }
   };
-}
 
-function readable(text) {
-  return String(text || "").replace(/\bopenalex:\s*W\d+(?:::c\d+)?|[^\s[\]()]*::c\d+\b/gi, "");
-}
+  const parseTableRow = (row) =>
+    row
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((cell) => cell.trim());
 
-// Only construct known elements. Both model output and paper text are untrusted.
-function formatPassage(root, text, cite) {
-  root.classList.add("passage");
-  function add(parent, tag) {
-    const node = document.createElement(tag);
-    parent.append(node);
-    return node;
-  }
-  function inline(parent, value, emphasis = true) {
-    const pattern = emphasis
-      ? /(\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|\[\d+\])/g
-      : /(\[\d+\])/g;
-    for (const part of value.split(pattern)) {
-      if (!part) continue;
-      if (emphasis && (part.startsWith("**") || part.startsWith("__")) && part.length > 4 &&
-          part.endsWith(part.slice(0, 2))) {
-        inline(add(parent, "strong"), part.slice(2, -2), false);
-      } else if (emphasis && /^\*[^*]+\*$/.test(part)) {
-        inline(add(parent, "em"), part.slice(1, -1), false);
-      } else {
-        const ref = cite && /^\[\d+\]$/.test(part) && cite(Number(part.slice(1, -1)));
-        parent.append(ref || part);
-      }
-    }
-  }
-  // PDF extraction can collapse the two outer pipes of adjacent rows onto one line.
-  const lines = text.split(/\r?\n/).flatMap(line => {
-    if (!/\|\s*:?-{3,}:?\s*\|/.test(line) || !/\|\s*\|/.test(line)) return [line];
-    const start = line.indexOf("|");
-    const end = line.lastIndexOf("|") + 1;
-    const rows = line.slice(start, end).replace(/\|[ \t]*\|/g, "|\n|").split("\n");
-    if (!cells(rows[1]).every(s => /^:?-{3,}:?$/.test(s))) return [line];
-    return [line.slice(0, start), ...rows, line.slice(end)].filter(Boolean);
-  }).map(line => line.trim());
-  function cells(line) {
-    return line?.includes("|") ? line.replace(/^\||\|$/g, "").split("|").map(s => s.trim()) : [];
-  }
-  let list, paragraph;
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const divider = cells(lines[i + 1]);
-    const firstPipe = line.indexOf("|");
-    const prefix = firstPipe > 0 && line.endsWith("|") &&
-      cells(line).length === divider.length + 1 ? line.slice(0, firstPipe).trim() : "";
-    const headers = cells(prefix ? line.slice(firstPipe) : line);
-    if (headers.length > 1 && headers.length === divider.length &&
-        divider.every(s => /^:?-{3,}:?$/.test(s))) {
-      for (let j = i + 2; j < lines.length && lines[j].startsWith("|"); j++) {
-        const row = lines[j];
-        const lastPipe = row.lastIndexOf("|");
-        if (row.endsWith("|") || cells(row).length !== headers.length + 1) continue;
-        lines.splice(j, 1, row.slice(0, lastPipe + 1), row.slice(lastPipe + 1).trim());
-        break;
-      }
-    }
-    if (headers.length > 1 && headers.length === divider.length &&
-        divider.every(s => /^:?-{3,}:?$/.test(s)) && cells(lines[i + 2]).length === headers.length) {
-      if (prefix) inline(add(root, "p"), prefix);
-      const wrap = add(root, "div");
-      wrap.className = "paper-table";
-      wrap.tabIndex = 0;
-      wrap.setAttribute("role", "region");
-      wrap.setAttribute("aria-label", "Table from research");
-      const table = add(wrap, "table");
-      const head = add(add(table, "thead"), "tr");
-      for (const label of headers) {
-        const th = add(head, "th");
-        th.scope = "col";
-        inline(th, label);
-      }
-      const body = add(table, "tbody");
-      i++;
-      while (cells(lines[i + 1]).length === headers.length) {
-        const tr = add(body, "tr");
-        cells(lines[++i]).forEach((value, j) => {
-          const cell = add(tr, j ? "td" : "th");
-          if (!j) cell.scope = "row";
-          if (/^[+-]?\d[\d.,]*%?$/.test(value)) cell.className = "measurement";
-          inline(cell, value);
-        });
-      }
-      list = paragraph = null;
+    const trimmed = lines[i].trim();
+
+    if (!trimmed) {
+      closeLists();
       continue;
     }
-    const heading = line.match(/^(#{1,6})\s+(.+)/);
-    const bullet = line.match(/^(?:[-*•+] |(\d+)[.)]\s+)(.+)/);
-    if (bullet) {
-      const tag = bullet[1] ? "ol" : "ul";
-      if (list?.localName !== tag) {
-        list = add(root, tag);
-        if (bullet[1]) list.start = Number(bullet[1]);
-      }
-      inline(add(list, "li"), bullet[2]);
-      paragraph = null;
-    } else {
-      list = null;
-      if (!line || heading) {
-        paragraph = null;
-        if (heading) inline(add(root, heading[1].length === 1 ? "h3" : "h4"), heading[2]);
-      } else {
-        if (paragraph) add(paragraph, "br");
-        else paragraph = add(root, "p");
-        inline(paragraph, line);
-      }
+
+    const codeMatch = trimmed.match(/^@@CODEBLOCK_(\d+)@@$/);
+    if (codeMatch) {
+      closeLists();
+      html.push(codeBlocks[Number(codeMatch[1])]);
+      continue;
     }
+
+    // Setext heading (e.g. "Title\n---" or "Title\n===")
+    const nextTrimmed = i + 1 < lines.length ? lines[i + 1].trim() : "";
+    if (/^={3,}$/.test(nextTrimmed)) {
+      closeLists();
+      html.push(`<h1>${formatInlineMarkdown(trimmed)}</h1>`);
+      i++;
+      continue;
+    }
+    if (/^-{3,}$/.test(nextTrimmed) && !trimmed.startsWith("|")) {
+      closeLists();
+      html.push(`<h2>${formatInlineMarkdown(trimmed)}</h2>`);
+      i++;
+      continue;
+    }
+
+    // Horizontal rule (---, ***, ___)
+    if (/^([-*_])\1{2,}$/.test(trimmed)) {
+      closeLists();
+      html.push("<hr>");
+      continue;
+    }
+
+    // Markdown table
+    if (
+      trimmed.includes("|") &&
+      /^\|?(\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$/.test(nextTrimmed)
+    ) {
+      closeLists();
+      const headers = parseTableRow(trimmed);
+      let tableHtml = "<table><thead><tr>";
+      for (const h of headers) {
+        tableHtml += `<th>${formatInlineMarkdown(h)}</th>`;
+      }
+      tableHtml += "</tr></thead><tbody>";
+      i += 2;
+      while (i < lines.length && lines[i].trim().includes("|")) {
+        const cells = parseTableRow(lines[i].trim());
+        tableHtml += "<tr>";
+        for (let c = 0; c < headers.length; c++) {
+          tableHtml += `<td>${formatInlineMarkdown(cells[c] || "")}</td>`;
+        }
+        tableHtml += "</tr>";
+        i++;
+      }
+      i--;
+      tableHtml += "</tbody></table>";
+      html.push(tableHtml);
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      closeLists();
+      const level = headingMatch[1].length;
+      html.push(`<h${level}>${formatInlineMarkdown(headingMatch[2])}</h${level}>`);
+      continue;
+    }
+
+    const quoteMatch = trimmed.match(/^>\s?(.*)$/);
+    if (quoteMatch) {
+      closeLists();
+      html.push(`<blockquote>${formatInlineMarkdown(quoteMatch[1])}</blockquote>`);
+      continue;
+    }
+
+    const ulMatch = trimmed.match(/^[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      if (inOl) {
+        html.push("</ol>");
+        inOl = false;
+      }
+      if (!inUl) {
+        html.push("<ul>");
+        inUl = true;
+      }
+      html.push(`<li>${formatInlineMarkdown(ulMatch[1])}</li>`);
+      continue;
+    }
+
+    const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+    if (olMatch) {
+      if (inUl) {
+        html.push("</ul>");
+        inUl = false;
+      }
+      if (!inOl) {
+        html.push("<ol>");
+        inOl = true;
+      }
+      html.push(`<li>${formatInlineMarkdown(olMatch[1])}</li>`);
+      continue;
+    }
+
+    closeLists();
+    html.push(`<p>${formatInlineMarkdown(trimmed)}</p>`);
+  }
+
+  closeLists();
+  return html.join("");
+}
+
+function autoResizePrompt() {
+  promptInput.style.height = "auto";
+  promptInput.style.height = `${Math.min(promptInput.scrollHeight, 160)}px`;
+}
+
+function setGeneratingState(isGenerating) {
+  if (isGenerating) {
+    sendButton.type = "button";
+    sendButton.textContent = "■";
+    sendButton.classList.add("is-stop");
+    sendButton.setAttribute("aria-label", "Stop generating");
+    sendButton.title = "Stop generating";
+  } else {
+    sendButton.type = "submit";
+    sendButton.textContent = "↑";
+    sendButton.classList.remove("is-stop");
+    sendButton.setAttribute("aria-label", "Send question");
+    sendButton.title = "Send question";
   }
 }
 
-function renderSources(group) {
-  showing = group;
-  sources.querySelectorAll("article").forEach(el => el.remove());
-  get("sources-title").textContent = group ? group.title : "Sample sources";
-  if (!group) return sources.append(...samples);
-  const items = group.items;
-  if (!items.length) {
-    const empty = document.createElement("article");
-    empty.textContent = "No sources cited yet.";
-    sources.append(empty);
-  }
-  for (const item of items) {
-    const card = document.createElement("article");
-    card.tabIndex = -1;
-    const number = group.display.get(item.number);
-    if (number) card.id = "source-" + number;
-    card.style.overflowWrap = "anywhere";
-    const title = document.createElement("h3");
-    const badge = document.createElement("span");
-    badge.className = "paper-number";
-    badge.textContent = number || "";
-    if (!group.related) title.append(badge);
-    title.append(readable(item.title).trim() || "Untitled paper");
-    const meta = document.createElement("small");
-    const start = item.page_start || item.page;
-    const pages = start && ("p. " + start + (item.page_end && item.page_end !== start ? "-" + item.page_end : ""));
-    meta.textContent = [item.publication_year, pages, item.section].map(readable).filter(Boolean).join(" · ");
-    const quote = document.createElement("div");
-    quote.dir = "auto";
-    formatPassage(quote, readable(item.text));
-    card.append(title, meta, quote);
-    const url = item.source_url || (item.doi && "https://doi.org/" + item.doi);
-    if (/^https?:\/\//i.test(url)) {
-      const link = document.createElement("a");
-      link.href = url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = "Open paper";
-      link.className = "paper-link";
-      card.append(link);
-    }
-    sources.append(card);
+function scrollToBottomIfNearEnd() {
+  const distanceFromBottom =
+    chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight;
+  if (distanceFromBottom < 140) {
+    chatScroll.scrollTop = chatScroll.scrollHeight;
   }
 }
-renderSources(selected);
+
+function authHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+  return headers;
+}
+
+async function apiRequest(path, options = {}) {
+  const { skipAuthRedirect = false, ...fetchOptions } = options;
+  const session = authToken;
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...fetchOptions,
+    headers: authHeaders({
+      "Content-Type": "application/json",
+      ...(fetchOptions.headers || {}),
+    }),
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (session !== authToken) throw Object.assign(new Error("Account changed"), { status: 401 });
+
+  if (!response.ok) {
+    const detail = data.detail;
+    const message =
+      typeof detail === "string"
+        ? detail
+        : Array.isArray(detail)
+          ? "Please check the form and try again."
+          : detail?.message || data.message || "API request failed.";
+    if (response.status === 401 && !skipAuthRedirect) {
+      handleUnauthorized(message);
+    }
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
+
+  return data;
+}
+
+function createAssistantMessageElement(initialText = "", meta = {}) {
+  const answer = document.createElement("div");
+  answer.className = "message assistant";
+  if (meta.id) answer.dataset.messageId = meta.id;
+
+  const author = document.createElement("b");
+  author.textContent = "AI Scholar";
+
+  const content = document.createElement("div");
+  content.className = "message-content";
+  content.dir = "auto";
+
+  const footer = document.createElement("div");
+  footer.className = "message-meta";
+  footer.append(createTimeElement(meta.createdAt));
+
+  answer.append(author, content, footer);
+  if (initialText) paintAnswer(answer, initialText, meta.sources || [], true);
+  return { answer, content };
+}
+
+function createUserMessageElement(text, meta = {}) {
+  const message = document.createElement("p");
+  message.className = "message user";
+  if (meta.id) message.dataset.messageId = meta.id;
+  const body = document.createElement("span");
+  body.className = "message-text";
+  body.textContent = text;
+  message.append(body, createTimeElement(meta.createdAt));
+  return message;
+}
+
+function paintAnswer(answer, raw, records, complete = false) {
+  const content = answer.querySelector(".message-content");
+  const text = complete ? readable(raw) : previewText(raw);
+  const papers = records.map((src, i) => ({
+    ...src,
+    number: Number(src.index ?? src.number ?? i + 1),
+    section: src.section_path || src.section,
+    text: src.snippet ?? src.text,
+    source_url: src.url || src.source_url,
+    title: src.title === src.paper_id ? "" : src.title,
+  }));
+  const group = references(text, papers, complete);
+  const previous = messageSources.get(answer);
+  messageSources.set(answer, group);
+  if (previous && showing === previous && !sources.hidden) {
+    if (previous.items.length !== group.items.length ||
+        previous.items.some((item, i) => item.number !== group.items[i].number)) renderSources(group);
+    else showing = group;
+  }
+  if (!papers.length) {
+    // Keep the account app's code blocks, links and quotes for ordinary replies.
+    content.innerHTML = renderMarkdown(readable(raw));
+    return;
+  }
+  const next = document.createElement("div");
+  content.classList.add("passage");
+  formatPassage(next, text, original => {
+    const n = group.display.get(original);
+    if (!n) return null;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "inline-ref";
+    button.textContent = String(n);
+    button.dataset.source = String(n);
+    button.setAttribute("aria-label", "Show source " + n);
+    button.setAttribute("aria-controls", "sources");
+    return button;
+  });
+  syncPassage(content, next);
+  if (complete && group.label) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "message-sources-btn view-papers";
+    button.textContent = group.label;
+    button.addEventListener("click", () => {
+      renderSources(group);
+      openSources(button);
+    });
+    answer.querySelector(".message-meta").append(button);
+  }
+}
+
+function highlightActiveConversation() {
+  const items = chatList.querySelectorAll(".chat-item");
+  for (const item of items) {
+    item.classList.toggle("active", item.dataset.conversationId === currentConversationId);
+  }
+}
+
+function startRenameConversation(item, titleSpan, conversation) {
+  if (item.querySelector(".chat-rename-input")) return;
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "chat-rename-input";
+  input.value = conversation.title || "New Chat";
+  input.maxLength = 150;
+  input.setAttribute("aria-label", "Conversation title");
+
+  const mainBtn = item.querySelector(".chat-item-main");
+  const actions = item.querySelector(".chat-item-actions");
+  mainBtn.hidden = true;
+  actions.hidden = true;
+  item.append(input);
+  input.focus();
+  input.select();
+
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+
+    const newTitle = input.value.trim();
+    input.remove();
+    mainBtn.hidden = false;
+    actions.hidden = false;
+
+    if (!save || !newTitle || newTitle === conversation.title) {
+      return;
+    }
+
+    try {
+      const updated = await apiRequest(`/api/chats/${conversation.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: newTitle }),
+      });
+      conversation.title = updated.title;
+      titleSpan.textContent = updated.title;
+    } catch (error) {
+      console.error("Could not rename conversation:", error);
+      alert(error.message || "Could not rename conversation.");
+    }
+  };
+
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      finish(true);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener("blur", () => finish(true));
+}
+
+async function handleDeleteConversation(conversation) {
+  const ongoing = activeStreams.get(conversation.id);
+  if (ongoing) {
+    ongoing.controller.abort();
+    activeStreams.delete(conversation.id);
+  }
+
+  try {
+    await apiRequest(`/api/chats/${conversation.id}`, {
+      method: "DELETE",
+    });
+
+    if (currentConversationId === conversation.id) {
+      resetToNewChat();
+    }
+    await loadConversations();
+  } catch (error) {
+    console.error("Could not delete conversation:", error);
+    alert(error.message || "Could not delete conversation.");
+  }
+}
+
+function buildChatItem(conversation, query = "") {
+  const item = document.createElement("div");
+  item.className = "chat-item";
+  item.dataset.conversationId = conversation.id;
+  if (conversation.id === currentConversationId) {
+    item.classList.add("active");
+  }
+
+  const mainBtn = document.createElement("button");
+  mainBtn.type = "button";
+  mainBtn.className = "chat-item-main";
+  const updated = toDate(conversation.updated_at);
+  mainBtn.title = conversation.title || "New Chat";
+
+  const title = document.createElement("span");
+  title.className = "chat-item-title";
+  setHighlightedText(title, conversation.title || "New Chat", query);
+
+  const when = document.createElement("small");
+  when.className = "chat-item-date";
+  when.textContent = shortWhen(updated);
+
+  mainBtn.append(title, when);
+  mainBtn.addEventListener("click", () => {
+    openConversation(conversation.id, query ? { query } : {});
+  });
+
+  const actions = document.createElement("div");
+  actions.className = "chat-item-actions";
+
+  const renameBtn = document.createElement("button");
+  renameBtn.type = "button";
+  renameBtn.className = "chat-action-btn";
+  renameBtn.title = "Rename chat";
+  renameBtn.setAttribute("aria-label", `Rename ${conversation.title || "chat"}`);
+  renameBtn.textContent = "✎";
+  renameBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    startRenameConversation(item, title, conversation);
+  });
+
+  const deleteBtn = document.createElement("button");
+  deleteBtn.type = "button";
+  deleteBtn.className = "chat-action-btn delete";
+  deleteBtn.title = "Delete chat";
+  deleteBtn.setAttribute("aria-label", `Delete ${conversation.title || "chat"}`);
+  deleteBtn.textContent = "×";
+  deleteBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    handleDeleteConversation(conversation);
+  });
+
+  actions.append(renameBtn, deleteBtn);
+  item.append(mainBtn, actions);
+  return item;
+}
+
+function showChatListMessage(text) {
+  chatList.replaceChildren();
+  const message = document.createElement("p");
+  message.className = "chat-empty";
+  message.textContent = text;
+  chatList.append(message);
+}
+
+function renderConversationList(conversations) {
+  chatHistoryTitle.textContent = "Your chats";
+  if (!conversations.length) {
+    showChatListMessage("No conversations yet");
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  let currentGroup = null;
+  for (const conversation of conversations) {
+    const group = dateGroupLabel(conversation.updated_at);
+    if (group !== currentGroup) {
+      currentGroup = group;
+      const label = document.createElement("h4");
+      label.className = "chat-group-label";
+      label.textContent = group;
+      fragment.append(label);
+    }
+    fragment.append(buildChatItem(conversation));
+  }
+  chatList.replaceChildren(fragment);
+}
+
+async function loadConversations() {
+  if (!authToken) return;
+  try {
+    conversationsCache = await apiRequest("/api/chats");
+    if (searchQuery) {
+      await runChatSearch(searchQuery);
+    } else {
+      renderConversationList(conversationsCache);
+    }
+  } catch (error) {
+    if (error.status === 401) return;
+    console.error("Could not load conversations:", error);
+    showChatListMessage("Backend offline");
+  }
+}
+
+function scheduleChatSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    searchQuery = chatSearchInput.value.trim();
+    if (!searchQuery) {
+      searchRequestId++;
+      renderConversationList(conversationsCache);
+      return;
+    }
+    runChatSearch(searchQuery);
+  }, 250);
+}
+
+async function runChatSearch(query) {
+  const requestId = ++searchRequestId;
+  chatHistoryTitle.textContent = "Searching…";
+  try {
+    const data = await apiRequest(
+      `/api/chats/search?q=${encodeURIComponent(query)}&limit=50`
+    );
+    if (requestId !== searchRequestId) return;
+    renderSearchResults(data.results || [], query);
+  } catch (error) {
+    if (requestId !== searchRequestId || error.status === 401) return;
+    console.error("Search failed:", error);
+    chatHistoryTitle.textContent = "Search";
+    showChatListMessage("Search is unavailable right now");
+  }
+}
+
+function renderSearchResults(results, query) {
+  const count = results.length;
+  chatHistoryTitle.textContent = count
+    ? `${count} chat${count === 1 ? "" : "s"} found`
+    : "Search";
+  if (!count) {
+    showChatListMessage(`No chats match "${query}"`);
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const result of results) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "chat-result";
+    wrapper.append(buildChatItem(result, query));
+
+    for (const match of result.matches || []) {
+      const snippetBtn = document.createElement("button");
+      snippetBtn.type = "button";
+      snippetBtn.className = "search-snippet";
+
+      const meta = document.createElement("small");
+      meta.textContent = `${match.role === "user" ? "You" : "AI Scholar"} · ${shortWhen(match.created_at)}`;
+      const text = document.createElement("span");
+      setHighlightedText(text, match.snippet, query);
+
+      snippetBtn.append(meta, text);
+      snippetBtn.addEventListener("click", () => {
+        openConversation(result.id, { messageId: match.message_id, query });
+      });
+      wrapper.append(snippetBtn);
+    }
+
+    fragment.append(wrapper);
+  }
+  chatList.replaceChildren(fragment);
+}
 
 function setNavigation(open) {
   sidebar.classList.toggle("open", open);
@@ -198,7 +827,6 @@ function setNavigation(open) {
 
 function showView(view) {
   const isChat = view === "chat";
-  renderSources(isChat ? selected : null);
   chat.hidden = !isChat;
   report.hidden = isChat;
   get("view-label").textContent = isChat ? "Research chat" : "Evidence brief";
@@ -210,7 +838,7 @@ function showView(view) {
 }
 
 function openSources(trigger, number) {
-  if (trigger === sourceToggle && !chat.hidden && showing !== selected) renderSources(selected);
+  if (trigger === sourceToggle || !report.hidden) renderSources(chat.hidden ? null : latestReferences());
   if (!number) sources.scrollTop = 0;
   sourceTrigger = trigger;
   sources.hidden = false;
@@ -221,240 +849,559 @@ function openSources(trigger, number) {
 function closeSources(restoreFocus = true) {
   sources.hidden = true;
   sourceToggle.setAttribute("aria-expanded", "false");
-  if (restoreFocus) sourceTrigger.focus();
+  if (restoreFocus && sourceTrigger) sourceTrigger.focus();
 }
 
-async function readAnswer(body, onProgress) {
-  const reader = body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let buffer = "";
+function resetToNewChat() {
+  setGeneratingState(false);
+  saveActiveConversationId(null);
+  highlightActiveConversation();
+  showView("chat");
+  messagesEl.replaceChildren();
+  renderSources(references("", []));
+  lastRenderedDay = null;
+  clearFindMarks();
+  updateFindCount();
+  welcome.hidden = false;
+  promptInput.value = "";
+  autoResizePrompt();
+  promptInput.focus();
+}
+
+async function createConversation() {
+  const conversation = await apiRequest("/api/chats", {
+    method: "POST",
+    body: JSON.stringify({ title: "New Chat" }),
+  });
+
+  saveActiveConversationId(conversation.id);
+  await loadConversations();
+  return conversation;
+}
+
+async function openConversation(conversationId, options = {}) {
   try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) throw new Error("Incomplete answer");
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop();
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        const event = JSON.parse(line);
-        if (event.type === "done" || event.type === "error") return event;
-        if (!["status", "delta"].includes(event.type) || typeof event.text !== "string") {
-          throw new Error("Unexpected response");
-        }
-        onProgress(event);
+    const conversation = await apiRequest(`/api/chats/${conversationId}`);
+    saveActiveConversationId(conversation.id);
+    highlightActiveConversation();
+
+    messagesEl.replaceChildren();
+    lastRenderedDay = null;
+    findHits = [];
+    findIndex = -1;
+    const ongoing = activeStreams.get(conversationId);
+    welcome.hidden = conversation.messages.length > 0 || Boolean(ongoing);
+
+    for (const message of conversation.messages) {
+      maybeAppendDaySeparator(message.created_at);
+      const meta = {
+        id: message.id,
+        createdAt: message.created_at,
+        sources: message.sources,
+        routeOutcome: message.route_outcome,
+      };
+      if (message.role === "user") {
+        messagesEl.append(createUserMessageElement(message.content, meta));
+      } else {
+        const { answer } = createAssistantMessageElement(message.content, meta);
+        messagesEl.append(answer);
       }
     }
-  } finally {
-    reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
 
-// Buffer ambiguous endings only in the preview. The original stream stays intact.
-function previewText(raw) {
-  const lines = raw.split(/\r?\n/);
-  const tail = lines.pop();
-  const previous = lines.at(-1)?.trim() || "";
-  if (tail.trimStart().startsWith("|")) {
-    const rows = previous.startsWith("|") ? [tail] : tail.split(/(?<=\|)[ \t]*(?=\|)/);
-    const last = rows.at(-1).trim();
-    const expected = previous.startsWith("|") ? previous : rows[0];
-    if (!last.endsWith("|") || last === "|" ||
-        last.split("|").length !== expected.split("|").length) rows.pop();
-    lines.push(...rows);
-  } else if (!tail.includes("|") && (!previous.includes("|") ||
-             (previous.startsWith("|") && !/^[\s:|-]+$/.test(previous)))) {
-    let line = tail.replace(/\[\d*$/, "").replace(/(?:^|\s)\S*(?:openalex:|::c)\S*$/i, "");
-    const markerPrefix = line.match(/^\s*(?:#{1,6}|[-+*•]|\d+[.)])\s+/)?.[0] || "";
-    line = line.slice(markerPrefix.length);
-    if (line.endsWith("*") && !line.endsWith("**") && line.split("**").length % 2 === 0) line = line.slice(0,-1);
-    for (const marker of ["**", "__", "*"]) {
-      const count = line.split(marker).length - 1;
-      if (count % 2 && !line.endsWith(marker)) line += marker;
-      else if (count % 2) line = line.slice(0, -marker.length);
+    if (ongoing) {
+      if (!ongoing.userSaved) {
+        maybeAppendDaySeparator(new Date());
+        messagesEl.append(createUserMessageElement(ongoing.userQuestion));
+      }
+      messagesEl.append(ongoing.answerEl);
+      setGeneratingState(true);
+    } else {
+      setGeneratingState(false);
     }
-    if (line && !/^\s*(?:#{1,6}|[-+*•]|\d+[.)])\s*$/.test(line)) lines.push(markerPrefix + line);
-  }
-  // Wait for the first complete row before showing a table.
-  while (lines.length && !lines.at(-1).trim()) lines.pop();
-  if (/^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines.at(-1)) && lines.at(-2)?.includes("|")) {
-    lines.splice(-2);
-  } else if (lines.at(-1)?.includes("|") &&
-             !lines.at(-2)?.includes("|")) lines.pop();
-  return readable(lines.join("\n"));
-}
 
-// Retain existing table scrollers, focused citations and unchanged paragraphs.
-function syncPassage(target, next) {
-  const incoming = Array.from(next.childNodes);
-  incoming.forEach((node, index) => {
-    const old = target.childNodes[index];
-    if (!old) target.append(node);
-    else if (old.isEqualNode(node)) return;
-    else if (old.nodeType === 3 && node.nodeType === 3) old.data = node.data;
-    else if (old.nodeType === 1 && node.nodeType === 1 && old.localName !== "button" &&
-             old.cloneNode(false).isEqualNode(node.cloneNode(false))) syncPassage(old, node);
-    else old.replaceWith(node);
-  });
-  while (target.childNodes.length > incoming.length) target.lastChild.remove();
+    showView("chat");
+
+    const target = options.messageId
+      ? messagesEl.querySelector(`[data-message-id="${CSS.escape(options.messageId)}"]`)
+      : null;
+
+    if (options.query) {
+      openFind(options.query, { focus: false, preferEl: target });
+    } else if (!findBar.hidden && findInput.value.trim()) {
+      runFind(findInput.value);
+    }
+
+    if (target) {
+      target.classList.remove("flash");
+      void target.offsetWidth;
+      target.classList.add("flash");
+      if (!options.query || !findHits.length) {
+        target.scrollIntoView({ block: "center" });
+      }
+    } else if (!options.query || !findHits.length) {
+      chatScroll.scrollTop = chatScroll.scrollHeight;
+    }
+  } catch (error) {
+    if (error.status === 401) return;
+    console.error("Could not open conversation:", error);
+    saveActiveConversationId(null);
+    highlightActiveConversation();
+    setGeneratingState(false);
+    welcome.hidden = false;
+  }
 }
 
 async function ask(question) {
-  if (pending) return;
+  if (currentConversationId && activeStreams.has(currentConversationId)) return;
 
+  if (!currentConversationId) {
+    try {
+      await createConversation();
+    } catch (error) {
+      console.error("Could not create conversation:", error);
+      alert("Could not create a conversation: " + error.message);
+      return;
+    }
+  }
+
+  const targetConversationId = currentConversationId;
   welcome.hidden = true;
-  const message = document.createElement("p");
-  message.className = "message user";
-  message.textContent = question;
+  maybeAppendDaySeparator(new Date());
+  const userMessageEl = createUserMessageElement(question);
+  const { answer, content: responseContentEl } = createAssistantMessageElement();
+  responseContentEl.textContent = "Reviewing your question…";
+  if (!sources.hidden) closeSources(false);
+  messagesEl.append(userMessageEl, answer);
 
-  const answer = document.createElement("div");
-  answer.className = "message assistant";
-  const author = document.createElement("b");
-  author.textContent = "AI Scholar";
-  const responseText = document.createElement("div");
-  responseText.className = "passage";
-  responseText.dir = "auto";
-  const status = document.createElement("small");
-  status.setAttribute("role", "status");
-  status.textContent = "Sending your question…";
-  answer.append(author, status, responseText);
-  messages.append(message, answer);
-  prompt.value = "";
+  promptInput.value = "";
+  autoResizePrompt();
+  chatScroll.scrollTop = chatScroll.scrollHeight;
 
-  const scroll = get("chat-scroll");
-  scroll.scrollTop = scroll.scrollHeight;
-  const request = new AbortController();
-  pending = request;
-  sendButton.disabled = true;
-  let failure = "I couldn’t finish the answer. Please try again.";
-  let follow = true;
-  function updateFollow() {
-    follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
-  }
-  scroll.addEventListener("scroll", updateFollow);
-  let frame = 0;
-  let raw = "";
-  let papers = [];
-  const previous = selected;
-  let group = references("", []);
-  function updateGroup(next) {
-    const replacePanel = showing === group || sourceTrigger === sourceToggle || sources.hidden;
-    group = selected = next;
-    if (!chat.hidden && replacePanel) renderSources(group);
-  }
-  updateGroup(group);
-  function sourceButton(label, number) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = label;
-    button.addEventListener("click", () => {
-      renderSources(group);
-      openSources(button, number);
-    });
-    return button;
-  }
-  function paint(text, complete = false) {
-    const nextGroup = references(text, papers, complete);
-    if (complete || nextGroup.items.length !== group.items.length ||
-        nextGroup.items.some((item, i) => item !== group.items[i])) updateGroup(nextGroup);
-    const next = document.createElement("div");
-    formatPassage(next, text, original => {
-      const n = nextGroup.display.get(original);
-      if (!n) return null;
-      const button = sourceButton(String(n), n);
-      button.className = "inline-ref";
-      button.setAttribute("aria-label", "Show source " + n);
-      button.setAttribute("aria-controls", "sources");
-      return button;
-    });
-    syncPassage(responseText, next);
-    if (follow && !chat.hidden) scroll.scrollTop = scroll.scrollHeight;
-  }
+  const controller = new AbortController();
+  const streamState = {
+    controller,
+    userQuestion: question,
+    userSaved: false,
+    rawAnswer: "",
+    sources: [],
+    complete: false,
+    answerEl: answer,
+    contentEl: responseContentEl,
+  };
+  messageSources.set(answer, references("", []));
+  activeStreams.set(targetConversationId, streamState);
+  setGeneratingState(true);
+
+  let streamError = null;
+
   try {
-    const response = await fetch("/api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question, history, summary }),
-      signal: request.signal,
-    });
-    if (!response.ok) {
-      if (response.status === 413) failure = "This conversation is too long. Please start a new chat.";
-      else if (response.status === 400) failure = "Please start a new chat and ask again.";
-      throw new Error();
-    }
-    const data = await readAnswer(response.body, event => {
-      if (request.signal.aborted) return;
-      if (event.type === "status") {
-        status.textContent = event.text;
-        if (Array.isArray(event.sources)) papers = event.sources;
-      } else {
-        raw += event.text;
-        if (!frame) frame = requestAnimationFrame(() => {
-          frame = 0;
-          if (!request.signal.aborted) paint(previewText(raw));
-        });
+    const response = await fetch(
+      `${API_BASE_URL}/api/chats/${targetConversationId}/messages/stream`,
+      {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ content: question }),
+        signal: controller.signal,
       }
-    });
-    if (request.signal.aborted) return;
-    if (data.type === "error") {
-      failure = data.text || failure;
-      throw new Error();
+    );
+
+    if (!response.ok || !response.body) {
+      const errData = await response.json().catch(() => ({}));
+      const detail =
+        typeof errData.detail === "string"
+          ? errData.detail
+          : "Could not reach the chat service.";
+      if (response.status === 401) {
+        handleUnauthorized(detail);
+      }
+      throw new Error(detail);
     }
-    if (!data.answer || !Array.isArray(data.sources) || !Array.isArray(data.recent)) throw new Error();
-    data.answer = readable(data.answer);
-    papers = data.sources;
-    paint(data.answer, true);
-    summary = data.summary;
-    history = [...data.recent, { question, answer: data.answer }];
-    if (group.label) {
-      const view = sourceButton(group.label);
-      view.className = "view-papers";
-      answer.append(view);
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let sseBuffer = "";
+
+    const handleSseBlock = (block) => {
+      if (controller.signal.aborted) return;
+      if (!block.trim()) return;
+      let eventName = "message";
+      const dataLines = [];
+
+      for (const line of block.split(/\r?\n/)) {
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+
+      if (!dataLines.length) return;
+      const payload = JSON.parse(dataLines.join("\n"));
+
+      if (eventName === "user_message") {
+        streamState.userSaved = true;
+        if (payload.id) userMessageEl.dataset.messageId = payload.id;
+        setMessageTime(userMessageEl, payload.created_at);
+      } else if (eventName === "status") {
+        responseContentEl.textContent = payload.text;
+      } else if (eventName === "evidence") {
+        streamState.sources = payload.sources || [];
+        responseContentEl.textContent = "Writing your answer…";
+      } else if (eventName === "token") {
+        streamState.rawAnswer += payload.content || "";
+        paintAnswer(answer, streamState.rawAnswer, streamState.sources);
+        if (currentConversationId === targetConversationId) {
+          scrollToBottomIfNearEnd();
+        }
+      } else if (eventName === "done") {
+        if (payload.assistant_message?.content) {
+          streamState.rawAnswer = payload.assistant_message.content;
+          streamState.complete = true;
+        }
+        if (payload.assistant_message?.id) {
+          answer.dataset.messageId = payload.assistant_message.id;
+          setMessageTime(answer, payload.assistant_message.created_at);
+        }
+        paintAnswer(answer, streamState.rawAnswer,
+          payload.sources || payload.assistant_message?.sources || streamState.sources, true);
+        if (!findBar.hidden && findInput.value.trim()) {
+          runFind(findInput.value, { keepPosition: true });
+        }
+        if (currentConversationId === targetConversationId) {
+          scrollToBottomIfNearEnd();
+        }
+      } else if (eventName === "error") {
+        streamError = payload.message || "The AI model is currently unavailable.";
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuffer += decoder.decode(value, { stream: true });
+
+      const parts = sseBuffer.split(/\r?\n\r?\n/);
+      sseBuffer = parts.pop() || "";
+      for (const part of parts) {
+        handleSseBlock(part);
+      }
     }
-  } catch {
-    if (!request.signal.aborted) {
-      updateGroup(previous);
-      responseText.textContent = failure;
-      if (!prompt.value) prompt.value = question;
+
+    if (sseBuffer.trim()) {
+      handleSseBlock(sseBuffer);
+    }
+
+    if (streamError || !streamState.complete) {
+      throw new Error(streamError);
+    }
+
+    await loadConversations();
+  } catch (error) {
+    if (controller.signal.aborted) {
+      if (!streamState.rawAnswer) {
+        streamState.contentEl.textContent = "Generation stopped.";
+      }
+    } else {
+      console.error("Message stream error:", error);
+      messageSources.delete(answer);
+      streamState.contentEl.textContent = "I couldn’t finish the answer. Please try again.";
+      if (currentConversationId === targetConversationId && !promptInput.value) {
+        promptInput.value = question;
+        autoResizePrompt();
+      }
     }
   } finally {
-    cancelAnimationFrame(frame);
-    status.remove();
-    scroll.removeEventListener("scroll", updateFollow);
-    if (pending === request) {
-      pending = null;
-      sendButton.disabled = false;
+    if (activeStreams.get(targetConversationId) === streamState) {
+      activeStreams.delete(targetConversationId);
     }
-    if (answer.isConnected && follow) scroll.scrollTop = scroll.scrollHeight;
+    if (currentConversationId === targetConversationId) {
+      setGeneratingState(false);
+      if (answer.isConnected) {
+        scrollToBottomIfNearEnd();
+      }
+    }
   }
 }
 
-for (const tab of tabs) tab.addEventListener("click", () => showView(tab.dataset.view));
+// Find in chat
+function clearFindMarks() {
+  for (const mark of messagesEl.querySelectorAll("mark.find-hit")) {
+    const parent = mark.parentNode;
+    if (!parent) continue;
+    parent.replaceChild(document.createTextNode(mark.textContent), mark);
+    parent.normalize();
+  }
+  findHits = [];
+  findIndex = -1;
+}
+
+function updateFindCount() {
+  if (!findInput.value.trim()) {
+    findCount.textContent = "";
+  } else if (!findHits.length) {
+    findCount.textContent = "No matches";
+  } else {
+    findCount.textContent = `${findIndex + 1} of ${findHits.length}`;
+  }
+}
+
+function searchableTextNodes() {
+  const walker = document.createTreeWalker(messagesEl, NodeFilter.SHOW_TEXT, {
+    acceptNode: (node) => {
+      const parent = node.parentElement;
+      if (!parent || !parent.closest(".message-text, .message-content")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (parent.closest(".typing-indicator, button")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  return nodes;
+}
+
+function runFind(query, { preferEl = null, keepPosition = false } = {}) {
+  const previousIndex = findIndex;
+  clearFindMarks();
+  const normalizedQuery = normalizeQuery(query || "");
+  if (!normalizedQuery) {
+    updateFindCount();
+    return;
+  }
+
+  for (const node of searchableTextNodes()) {
+    const ranges = findRanges(node.nodeValue, normalizedQuery);
+    if (!ranges.length) continue;
+    const marks = [];
+    let rest = node;
+    let offset = 0;
+    for (const [start, end] of ranges) {
+      const matchNode = rest.splitText(start - offset);
+      rest = matchNode.splitText(end - start);
+      offset = end;
+      const mark = document.createElement("mark");
+      mark.className = "find-hit";
+      matchNode.replaceWith(mark);
+      mark.append(matchNode);
+      marks.push(mark);
+    }
+    findHits.push(...marks);
+  }
+
+  if (!findHits.length) {
+    updateFindCount();
+    return;
+  }
+  let start = 0;
+  if (preferEl) {
+    const inside = findHits.findIndex((mark) => preferEl.contains(mark));
+    if (inside >= 0) start = inside;
+  } else if (keepPosition && previousIndex >= 0) {
+    start = Math.min(previousIndex, findHits.length - 1);
+  }
+  goToFindHit(start, !keepPosition);
+}
+
+function goToFindHit(index, scroll = true) {
+  if (!findHits.length) {
+    updateFindCount();
+    return;
+  }
+  findIndex = (index + findHits.length) % findHits.length;
+  findHits.forEach((mark, i) => mark.classList.toggle("current", i === findIndex));
+  if (scroll) findHits[findIndex].scrollIntoView({ block: "center" });
+  updateFindCount();
+}
+
+function openFind(prefill = null, { focus = true, preferEl = null } = {}) {
+  findBar.hidden = false;
+  findToggle.setAttribute("aria-expanded", "true");
+  if (prefill !== null) findInput.value = prefill;
+  runFind(findInput.value, { preferEl });
+  if (focus) {
+    findInput.focus();
+    findInput.select();
+  }
+}
+
+function closeFind(restoreFocus = true) {
+  clearTimeout(findTimer);
+  findBar.hidden = true;
+  findToggle.setAttribute("aria-expanded", "false");
+  findInput.value = "";
+  clearFindMarks();
+  updateFindCount();
+  if (restoreFocus) findToggle.focus();
+}
+
+// Accounts
+function setAuthMode(mode) {
+  authMode = mode;
+  const isRegister = mode === "register";
+  get("auth-title").textContent = isRegister ? "Create your account" : "Welcome back";
+  get("auth-subtitle").textContent = isRegister
+    ? "Your chats are saved to your account and only you can see them."
+    : "Log in to see your research chats.";
+  authSubmit.textContent = isRegister ? "Create account" : "Log in";
+  get("auth-switch-text").textContent = isRegister
+    ? "Already have an account?"
+    : "New to AI Scholar?";
+  authSwitch.textContent = isRegister ? "Log in" : "Create an account";
+  get("auth-hint").hidden = !isRegister;
+  authPassword.autocomplete = isRegister ? "new-password" : "current-password";
+  showAuthError("");
+}
+
+function showAuthError(message) {
+  authError.textContent = message || "";
+  authError.hidden = !message;
+}
+
+function setAppInert(inert) {
+  sidebar.inert = inert;
+  mainEl.inert = inert;
+  sources.inert = inert;
+}
+
+function showAuthScreen(message = "") {
+  if (!sources.hidden) closeSources(false);
+  authScreen.hidden = false;
+  setAppInert(true);
+  showAuthError(message);
+  (authUsername.value ? authPassword : authUsername).focus();
+}
+
+function hideAuthScreen() {
+  authScreen.hidden = true;
+  setAppInert(false);
+  showAuthError("");
+}
+
+function renderUserBox() {
+  const name = currentUser?.username || "";
+  get("user-name").textContent = name;
+  get("user-name").title = currentUser?.is_admin ? `${name} (admin)` : name;
+  get("user-avatar").textContent = name.slice(0, 1).toUpperCase();
+}
+
+function setSession(token, user) {
+  authToken = token;
+  currentUser = user;
+  localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(USER_KEY, JSON.stringify(user));
+  renderUserBox();
+}
+
+function clearSession() {
+  authToken = null;
+  currentUser = null;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+}
+
+function logout(message = "") {
+  for (const stream of activeStreams.values()) stream.controller.abort();
+  activeStreams.clear();
+  clearSession();
+  closeFind(false);
+  clearTimeout(searchTimer);
+  searchRequestId++;
+  chatSearchInput.value = "";
+  searchQuery = "";
+  conversationsCache = [];
+  chatList.replaceChildren();
+  resetToNewChat();
+  authPassword.value = "";
+  showAuthScreen(message);
+}
+
+function handleUnauthorized(message) {
+  if (!authToken) return;
+  logout(message || "Please log in again.");
+}
+
+async function handleAuthSubmit(event) {
+  event.preventDefault();
+  const username = authUsername.value.trim();
+  const password = authPassword.value;
+  if (!username || !password) {
+    showAuthError("Please enter your username and password.");
+    return;
+  }
+
+  authSubmit.disabled = true;
+  showAuthError("");
+  try {
+    const data = await apiRequest(`/api/auth/${authMode === "register" ? "register" : "login"}`, {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+      skipAuthRedirect: true,
+    });
+    setSession(data.access_token, data.user);
+    authPassword.value = "";
+    hideAuthScreen();
+    await startApp();
+  } catch (error) {
+    showAuthError(
+      error.message === "Failed to fetch"
+        ? "Cannot reach the server. Make sure the backend is running."
+        : error.message
+    );
+  } finally {
+    authSubmit.disabled = false;
+  }
+}
+
+async function startApp() {
+  renderUserBox();
+  await loadConversations();
+  const savedId = getSavedConversationId();
+  if (savedId) {
+    await openConversation(savedId);
+  } else {
+    resetToNewChat();
+  }
+}
+
+// Event listeners
+for (const tab of tabs) {
+  tab.addEventListener("click", () => showView(tab.dataset.view));
+}
+
 for (const button of document.querySelectorAll("[data-prompt]")) {
   button.addEventListener("click", () => {
     ask(button.dataset.prompt);
-    prompt.focus();
+    promptInput.focus();
   });
 }
 
-document.querySelector(".new-chat").addEventListener("click", () => {
-  pending?.abort();
-  selected = references("", []);
-  history = [];
-  summary = "";
-  pending = null;
-  sendButton.disabled = false;
-  showView("chat");
-  messages.replaceChildren();
-  welcome.hidden = false;
-  prompt.value = "";
-  prompt.focus();
+document.querySelector(".new-chat").addEventListener("click", resetToNewChat);
+
+get("brand-link").addEventListener("click", (event) => {
+  event.preventDefault();
+  resetToNewChat();
 });
 
-get("composer").addEventListener("submit", (event) => {
+promptInput.addEventListener("input", autoResizePrompt);
+promptInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    composer.requestSubmit();
+  }
+});
+
+sendButton.addEventListener("click", () => {
+  if (currentConversationId && sendButton.classList.contains("is-stop")) {
+    activeStreams.get(currentConversationId)?.controller.abort();
+  }
+});
+
+composer.addEventListener("submit", (event) => {
   event.preventDefault();
-  const question = prompt.value.trim();
+  const question = promptInput.value.trim();
   if (question) ask(question);
 });
 
@@ -463,18 +1410,31 @@ navToggle.addEventListener("click", () => {
   setNavigation(open);
   if (open) sidebar.querySelector(".new-chat").focus();
 });
+
 sourceToggle.addEventListener("click", () => {
   if (sources.hidden) openSources(sourceToggle);
   else closeSources();
 });
+
 get("close-sources").addEventListener("click", () => closeSources());
+
 document.addEventListener("click", (event) => {
   const citation = event.target.closest("[data-source]");
-  if (citation) openSources(citation, citation.dataset.source);
-  if (sidebar.classList.contains("open") && !sidebar.contains(event.target) && !navToggle.contains(event.target)) {
+  if (citation) {
+    const answerEl = citation.closest(".message.assistant");
+    const saved = answerEl ? messageSources.get(answerEl) : null;
+    if (saved) renderSources(saved);
+    openSources(citation, citation.dataset.source);
+  }
+  if (
+    sidebar.classList.contains("open") &&
+    !sidebar.contains(event.target) &&
+    !navToggle.contains(event.target)
+  ) {
     setNavigation(false);
   }
 });
+
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   if (!sources.hidden) closeSources();
@@ -483,3 +1443,64 @@ document.addEventListener("keydown", (event) => {
     navToggle.focus();
   }
 });
+
+authForm.addEventListener("submit", handleAuthSubmit);
+authSwitch.addEventListener("click", () => {
+  setAuthMode(authMode === "login" ? "register" : "login");
+  authUsername.focus();
+});
+get("logout-btn").addEventListener("click", () => logout());
+
+chatSearchInput.addEventListener("input", scheduleChatSearch);
+chatSearchInput.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && chatSearchInput.value) {
+    event.stopPropagation();
+    chatSearchInput.value = "";
+    scheduleChatSearch();
+  }
+});
+
+findToggle.addEventListener("click", () => {
+  if (findBar.hidden) openFind();
+  else closeFind();
+});
+findInput.addEventListener("input", () => {
+  clearTimeout(findTimer);
+  findTimer = setTimeout(() => runFind(findInput.value), 150);
+});
+findInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    clearTimeout(findTimer);
+    if (normalizeQuery(findInput.value) && !findHits.length) {
+      runFind(findInput.value);
+    } else {
+      goToFindHit(findIndex + (event.shiftKey ? -1 : 1));
+    }
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    closeFind();
+  }
+});
+get("find-next").addEventListener("click", () => goToFindHit(findIndex + 1));
+get("find-prev").addEventListener("click", () => goToFindHit(findIndex - 1));
+get("find-close").addEventListener("click", () => closeFind());
+
+// Initialize app
+(async function init() {
+  setAuthMode("login");
+  if (!authToken) {
+    showAuthScreen();
+    return;
+  }
+  renderUserBox();
+  try {
+    const me = await apiRequest("/api/auth/me");
+    setSession(authToken, me);
+  } catch (error) {
+    if (error.status === 401 || !authToken) return;
+  }
+  hideAuthScreen();
+  await startApp();
+})();
