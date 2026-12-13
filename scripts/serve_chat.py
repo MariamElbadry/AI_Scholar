@@ -2,12 +2,19 @@
 
 import json
 import logging
+import os
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import re
 from urllib.request import Request, urlopen
-from retrieval import search
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from answer_guard import guard_answer
+from query_router import check_scope, insufficient_evidence_reply, model_unavailable_reply, retrieval_failed_reply
+from scripts.retrieval import search
 
 UI = Path(__file__).resolve().parents[1] / "ui"
 STATIC = {
@@ -24,7 +31,7 @@ SUMMARY_CHAR_LIMIT = 2_400
 
 def generate(messages, limit=900, emit=None):
     roles = {"human": "user", "ai": "assistant", "system": "system"}
-    payload = dict(model="qwen3:4b-instruct", stream=True,
+    payload = dict(model=os.getenv("AI_SCHOLAR_MODEL", "qwen3:4b-instruct"), stream=True,
                     messages=[{"role": roles[r], "content": t} for r, t in messages],
                     options={"num_ctx": 8192, "num_predict": limit, "temperature": 0.1})
     request = Request("http://127.0.0.1:11434/api/chat",
@@ -166,11 +173,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.emit("status", text="Looking through papers…")
             query = question.strip()
+            scope = check_scope(query)
+            if not scope.in_scope and not scope.is_ambiguous:
+                self.emit("done", answer=scope.fixed_reply, sources=[], summary=summary,
+                          recent=history[-RECENT_TURNS:])
+                return
             if history and re.search(r"\b(it|they|those|these|their|them|this)\b", query, re.I):
                 query += " " + history[-1]["question"][:300]
             sources, _ = search(query)
+            if not sources:
+                self.emit("done", answer=insufficient_evidence_reply(question), sources=[],
+                          summary=summary, recent=history[-RECENT_TURNS:])
+                return
             for item in sources:
-                for field in ("chunk_id", "source_id", "rank_score"):
+                for field in ("chunk_id", "source_id", "rank_score", "relevance"):
                     item.pop(field, None)
             stage = "history"
             if history:
@@ -185,25 +201,17 @@ class Handler(BaseHTTPRequestHandler):
                         for x in sources]
             messages.append(("human", json.dumps({"excerpts": evidence, "question": question},
                                                   ensure_ascii=False)))
-            answer = "No matches. Try specific terms from the papers."
-            if sources:
-                stage = "answer"
-                self.emit("status", text="Writing your answer…", sources=sources)
-                answer = generate(messages, emit=self.emit)
-                refs = re.findall(r"\[(\d+)\]", answer)
-                valid = {str(x["number"]) for x in sources}
-                if not refs or not set(refs) <= valid:
-                    answer = "I couldn’t match the answer to its sources. You can review the passages below."
+            stage = "answer"
+            self.emit("status", text="Writing your answer…", sources=sources)
+            answer = guard_answer(generate(messages, emit=self.emit), (x["number"] for x in sources))
             self.emit("done", answer=answer, sources=sources, summary=summary, recent=recent)
         except ClientGone:
             return
         except Exception:
             logging.exception("Chat failed during %s", stage)
-            reason = {"search": "I couldn’t search the papers.",
-                      "history": "I couldn’t review our conversation.",
-                      "answer": "I couldn’t finish the answer."}
+            reason = retrieval_failed_reply(question) if stage == "search" else model_unavailable_reply(question)
             try:
-                self.emit("error", text=reason[stage] + " Please try again.")
+                self.emit("error", text=reason)
             except ClientGone:
                 pass
 
