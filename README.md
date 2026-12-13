@@ -2,23 +2,41 @@
 
 AI Scholar is a research assistance prototype under development. It aims to help researchers explore scientific literature, understand previous work, compare experiments, identify limitations and potential research gaps, and find datasets and code through answers grounded in cited papers.
 
-Researchers will be able to ask questions such as “What are the latest developments in this field?”, “How do these methods compare?”, and “Which datasets did these studies use?”. The planned retrieval-augmented generation (RAG) workflow will retrieve evidence from the stored collection and generate an answer with citations.
+## Start research chat on Windows
 
-## Start research chat with accounts
-
-Use Python 3.12 with SQLite FTS5. Start Ollama with the local model `qwen3:4b-instruct` available. Run these PowerShell commands from the repository root. Skip the first two commands if you already have the account environment.
+Install [Python 3.12 for Windows](https://www.python.org/downloads/windows/) with SQLite FTS5 and [Ollama for Windows](https://ollama.com/download/windows). Start Ollama. Open PowerShell in the cloned repository and run this command for both first setup and later launches.
 
 ```powershell
-python -m venv "$HOME\.venvs\ai-scholar-accounts"
-& "$HOME\.venvs\ai-scholar-accounts\Scripts\python.exe" -m pip install -r requirements-accounts.txt
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+When startup finishes, open [Research chat](http://127.0.0.1:8000/ui/) and register or sign in. Keep the terminal open. Press Ctrl+C to stop. The execution policy option applies only to this PowerShell process.
+
+### What setup does
+
+1. Creates or reuses `$HOME\.venvs\ai-scholar-accounts`, checks Python 3.12 and FTS5, and installs `requirements-accounts.txt` there. Ignore the repository's tracked `.venv`.
+2. Downloads the team collection from Google Drive into `data/chunks/chunks.jsonl` if missing. Setup checks the SHA-256 of both downloads and existing files. A mismatch stops setup without replacing your copy.
+3. Checks Ollama on this computer and pulls `qwen3:4b-instruct` if missing. Allow several GB for the first model download.
+4. Builds or reuses `knowledge_base/chat-fts-v1.sqlite3` for 120,245 passages and starts the authenticated app on loopback. No PDF processing or corpus embedding is required.
+
+### Options and troubleshooting
+
+Append any of these options to the setup command.
+
+- `-SetupOnly` prepares everything and exits before starting the app.
+- `-PythonPath "C:\path\to\python.exe"` selects Python 3.12 when creating the environment. If an old environment is broken, rename it first.
+- `-Chunks "C:\Downloads\chunks.jsonl"` supplies a local copy if Drive is blocked. A Google Drive file link also works. Alternatively set `AI_SCHOLAR_CHUNKS_SOURCE`. All sources must match the team checksum. If an existing copy differs, move it aside only after checking which version you need.
+- If Ollama is unavailable, start it and retry. Set `AI_SCHOLAR_MODEL` to override the default model. If port 8000 is occupied, stop the previous app instance before rerunning setup.
+
+All signed-in accounts on this computer share the papers. Each account sees its own chats and saved passages. The first registration inherits any pre-account chats. Protect the database and signing key under `backend/data`. Check important claims against the cited passages.
+
+For an explicitly configured FAISS index, use the manual command below from a prepared environment. The team installer stops when custom index settings are present. Leave `SCHOLAR_EMBED_MODEL` unset for keyword search unless the original embedding model and row order are confirmed. Vector search also needs NumPy.
+
+```powershell
 & "$HOME\.venvs\ai-scholar-accounts\Scripts\python.exe" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open [Research chat](http://127.0.0.1:8000/ui/) and register or sign in. All accounts can search the shared research papers. Conversations and their saved passages belong to the signed-in account. Keep the server on loopback and protect the local database and signing key. The first registration inherits any pre-account chats.
-
-Place the collection at `data/chunks/chunks.jsonl` under the repository root. The first search builds or reuses `knowledge_base/chat-fts-v1.sqlite3`. Only paper text and titles enter that index. The account service uses a registered retriever or explicitly configured FAISS index in preference to this collection. It does not fall back to web search or an unsupported model answer. Check claims against the linked passages. Citation checks verify numbers, not scientific accuracy.
-
-Set `AI_SCHOLAR_MODEL` to override the Ollama chat model. Keep `SCHOLAR_EMBED_MODEL` unset for keyword search unless the original embedding model and row order are confirmed. Vector search also needs NumPy. The standalone `scripts/serve_chat.py` preview has no accounts or persistent chat history.
+The standalone `scripts/serve_chat.py` preview has no accounts or persistent chat history.
 
 ## Project status
 
