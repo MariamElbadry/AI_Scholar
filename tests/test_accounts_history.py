@@ -238,3 +238,75 @@ def test_normalization_helper():
     assert norm("إِنَّ الأَسَدَ") == norm("ان الاسد")
     assert norm("مستشفى") == norm("مستشفي")
     assert norm("NER") == "ner"
+
+
+def test_account_papers_and_private_history(client, users, tmp_path, monkeypatch):
+    from backend.services import rag_service
+    from scripts import retrieval
+
+    chunks = tmp_path / "papers.jsonl"
+    chunks.write_text(json.dumps({
+        "source_id": "openalex:W123", "chunk_id": "openalex:W123::c01",
+        "title": "Dental detection", "page_start": 3, "page_end": 4,
+        "source_url": "https://example.org/paper", "text": "Dental AI uses YOLO.",
+    }) + "\n", encoding="utf8")
+    monkeypatch.setattr(retrieval, "CHUNKS", chunks)
+    monkeypatch.setattr(retrieval, "KB", tmp_path)
+    monkeypatch.setattr(retrieval, "CACHE", tmp_path / "cache.db")
+    monkeypatch.delenv("SCHOLAR_EMBED_MODEL", raising=False)
+    monkeypatch.setattr(rag_service, "_rag_initialized", False)
+    monkeypatch.setattr(rag_service, "_rag_retriever", None)
+    monkeypatch.setattr(rag_service, "RAG_INDEX_PATH", "")
+    monkeypatch.setattr(rag_service, "RAG_CHUNKS_PATH", "")
+    monkeypatch.setattr(chat_service, "resolve_route", rag_service.resolve_route)
+
+    async def reply(messages, system_prompt):
+        assert "Dental AI uses YOLO." in system_prompt
+        yield "Dental detection [1]."
+
+    monkeypatch.setattr(chat_service, "generate_response_stream", reply)
+    ids = []
+    for account in users.values():
+        token = account["access_token"]
+        chat = client.post("/api/chats", json={"title": "Research"}, headers=_auth(token)).json()
+        ids.append(chat["id"])
+        events = _ask(client, token, chat["id"], "AI dental detection")
+        assert events["evidence"]["sources"] == events["done"]["sources"]
+        source = events["done"]["sources"][0]
+        assert source["page_end"] == 4 and source["source_url"].endswith("/paper")
+        assert "openalex:" not in json.dumps(source)
+        detail = client.get("/api/chats/" + chat["id"], headers=_auth(token)).json()
+        assert detail["messages"][-1]["sources"] == [source]
+        assert detail["messages"][-1]["content"] == "Dental detection [1]."
+
+    path = "/api/chats/" + ids[0]
+    assert client.get(path, headers=_auth(token)).status_code == 404
+    assert client.post(path + "/messages/stream", json={"content": "AI"}).status_code == 401
+    monkeypatch.setattr(retrieval, "CHUNKS", tmp_path / "missing.jsonl")
+    missing = _ask(client, token, ids[1], "AI dental detection")["done"]
+    assert missing["route_outcome"] == "insufficient_evidence"
+    assert not missing["sources"]
+    assert "verify" in chat_service.grounded_answer("Unsupported [5]", [source])
+    assert "verify" in chat_service.grounded_answer("No reference", [source])
+
+
+def test_configured_retriever_and_citation_guard(client, users, monkeypatch):
+    from backend.services import rag_service
+
+    class Custom:
+        is_ready = True
+
+        def retrieve(self, query, top_k):
+            return [RetrievedChunk("c2", "p2", "Configured study", "Results", 6, "Evidence", 0.91)]
+
+    monkeypatch.setattr(rag_service, "_rag_initialized", True)
+    monkeypatch.setattr(rag_service, "_rag_retriever", Custom())
+    monkeypatch.setattr(chat_service, "resolve_route", rag_service.resolve_route)
+    token = users["other"]["access_token"]
+    chat = client.post("/api/chats", json={"title": "Custom"}, headers=_auth(token)).json()
+    response = client.post("/api/chats/" + chat["id"] + "/messages",
+                           json={"content": "AI detection"}, headers=_auth(token))
+    assert response.status_code == 200
+    assert response.json()["sources"][0]["title"] == "Configured study"
+    # The mock returns an uncited title, which must never become the saved answer.
+    assert "verify" in response.json()["assistant_message"]["content"]

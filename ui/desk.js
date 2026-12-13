@@ -58,6 +58,14 @@ let findHits = [];
 let findIndex = -1;
 let lastRenderedDay = null;
 const messageSources = new WeakMap();
+const samples = [...sources.querySelectorAll("article")];
+let showing = null;
+
+function latestReferences() {
+  const last = messagesEl.querySelectorAll(".message.assistant");
+  const latest = last[last.length - 1];
+  return latest ? messageSources.get(latest) || references("", []) : references("", []);
+}
 
 function readStoredUser() {
   try {
@@ -439,6 +447,7 @@ function authHeaders(extra = {}) {
 
 async function apiRequest(path, options = {}) {
   const { skipAuthRedirect = false, ...fetchOptions } = options;
+  const session = authToken;
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...fetchOptions,
     headers: authHeaders({
@@ -448,6 +457,7 @@ async function apiRequest(path, options = {}) {
   });
 
   const data = await response.json().catch(() => ({}));
+  if (session !== authToken) throw Object.assign(new Error("Account changed"), { status: 401 });
 
   if (!response.ok) {
     const detail = data.detail;
@@ -478,18 +488,14 @@ function createAssistantMessageElement(initialText = "", meta = {}) {
 
   const content = document.createElement("div");
   content.className = "message-content";
-  if (initialText) {
-    content.innerHTML = renderMarkdown(initialText);
-  }
+  content.dir = "auto";
 
   const footer = document.createElement("div");
   footer.className = "message-meta";
   footer.append(createTimeElement(meta.createdAt));
 
   answer.append(author, content, footer);
-  if (meta.sources?.length) {
-    setAssistantSources(answer, meta.sources, meta.routeOutcome);
-  }
+  if (initialText) paintAnswer(answer, initialText, meta.sources || [], true);
   return { answer, content };
 }
 
@@ -504,62 +510,55 @@ function createUserMessageElement(text, meta = {}) {
   return message;
 }
 
-function setAssistantSources(answerEl, sourcesList, routeOutcome) {
-  if (!Array.isArray(sourcesList) || !sourcesList.length) return;
-  messageSources.set(answerEl, { sources: sourcesList, routeOutcome });
-
-  const footer = answerEl.querySelector(".message-meta");
-  let button = footer.querySelector(".message-sources-btn");
-  if (!button) {
-    button = document.createElement("button");
+function paintAnswer(answer, raw, records, complete = false) {
+  const content = answer.querySelector(".message-content");
+  const text = complete ? readable(raw) : previewText(raw);
+  const papers = records.map((src, i) => ({
+    ...src,
+    number: Number(src.index ?? src.number ?? i + 1),
+    section: src.section_path || src.section,
+    text: src.snippet ?? src.text,
+    source_url: src.url || src.source_url,
+    title: src.title === src.paper_id ? "" : src.title,
+  }));
+  const group = references(text, papers, complete);
+  const previous = messageSources.get(answer);
+  messageSources.set(answer, group);
+  if (previous && showing === previous && !sources.hidden) {
+    if (previous.items.length !== group.items.length ||
+        previous.items.some((item, i) => item.number !== group.items[i].number)) renderSources(group);
+    else showing = group;
+  }
+  if (!papers.length) {
+    // Keep the account app's code blocks, links and quotes for ordinary replies.
+    content.innerHTML = renderMarkdown(readable(raw));
+    return;
+  }
+  const next = document.createElement("div");
+  content.classList.add("passage");
+  formatPassage(next, text, original => {
+    const n = group.display.get(original);
+    if (!n) return null;
+    const button = document.createElement("button");
     button.type = "button";
-    button.className = "message-sources-btn";
+    button.className = "inline-ref";
+    button.textContent = String(n);
+    button.dataset.source = String(n);
+    button.setAttribute("aria-label", "Show source " + n);
+    button.setAttribute("aria-controls", "sources");
+    return button;
+  });
+  syncPassage(content, next);
+  if (complete && group.label) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "message-sources-btn view-papers";
+    button.textContent = group.label;
     button.addEventListener("click", () => {
-      renderSourcesPanel(sourcesList, routeOutcome);
+      renderSources(group);
       openSources(button);
     });
-    footer.append(button);
-  }
-  const label = routeOutcome === "web_search" ? "web source" : "source";
-  button.textContent = `▤ ${sourcesList.length} ${label}${sourcesList.length === 1 ? "" : "s"}`;
-  linkCitations(answerEl.querySelector(".message-content"), sourcesList.length);
-}
-
-function linkCitations(contentEl, count) {
-  if (!contentEl || !count) return;
-  const walker = document.createTreeWalker(contentEl, NodeFilter.SHOW_TEXT, {
-    acceptNode: (node) =>
-      node.parentElement.closest("code, pre, a, button")
-        ? NodeFilter.FILTER_REJECT
-        : NodeFilter.FILTER_ACCEPT,
-  });
-  const nodes = [];
-  while (walker.nextNode()) nodes.push(walker.currentNode);
-
-  for (const node of nodes) {
-    const text = node.nodeValue;
-    const pattern = /\[(\d{1,2})\]/g;
-    if (!pattern.test(text)) continue;
-    pattern.lastIndex = 0;
-    const fragment = document.createDocumentFragment();
-    let last = 0;
-    let match;
-    while ((match = pattern.exec(text))) {
-      const number = Number(match[1]);
-      if (number < 1 || number > count) continue;
-      if (match.index > last) fragment.append(text.slice(last, match.index));
-      const citation = document.createElement("button");
-      citation.type = "button";
-      citation.className = "citation inline-citation";
-      citation.dataset.source = String(number);
-      citation.setAttribute("aria-label", `Show source ${number}`);
-      citation.textContent = String(number);
-      fragment.append(citation);
-      last = match.index + match[0].length;
-    }
-    if (last === 0) continue;
-    if (last < text.length) fragment.append(text.slice(last));
-    node.replaceWith(fragment);
+    answer.querySelector(".message-meta").append(button);
   }
 }
 
@@ -839,62 +838,12 @@ function showView(view) {
 }
 
 function openSources(trigger, number) {
+  if (trigger === sourceToggle || !report.hidden) renderSources(chat.hidden ? null : latestReferences());
+  if (!number) sources.scrollTop = 0;
   sourceTrigger = trigger;
   sources.hidden = false;
   sourceToggle.setAttribute("aria-expanded", "true");
   (number ? get("source-" + number) : sources).focus();
-}
-
-function renderSourcesPanel(sourcesList, routeOutcome) {
-  if (!Array.isArray(sourcesList) || !sourcesList.length) return;
-
-  const head = sources.querySelector(".sources-head");
-  const titleEl = get("sources-title");
-  if (titleEl) {
-    titleEl.textContent =
-      routeOutcome === "web_search" ? "Web fallback sources" : "Retrieved paper sources";
-  }
-
-  const fragment = document.createDocumentFragment();
-  if (head) fragment.append(head);
-
-  for (const src of sourcesList) {
-    const article = document.createElement("article");
-    article.id = `source-${src.index}`;
-    article.tabIndex = -1;
-
-    const badge = document.createElement("span");
-    badge.className = "citation";
-    badge.textContent = String(src.index);
-
-    const h3 = document.createElement("h3");
-    if (src.url) {
-      const link = document.createElement("a");
-      link.href = src.url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = src.title || "Source";
-      h3.append(link);
-    } else {
-      h3.textContent = src.title || "Untitled Paper";
-    }
-
-    const p = document.createElement("p");
-    p.textContent = src.snippet || "";
-
-    const meta = document.createElement("small");
-    if (src.type === "paper") {
-      const pageLabel = src.page != null ? `Page ${src.page}` : "Page N/A";
-      meta.textContent = `${src.section_path || "Section"} · ${pageLabel}`;
-    } else {
-      meta.textContent = src.url || "External web search";
-    }
-
-    article.append(badge, h3, p, meta);
-    fragment.append(article);
-  }
-
-  sources.replaceChildren(fragment);
 }
 
 function closeSources(restoreFocus = true) {
@@ -909,6 +858,7 @@ function resetToNewChat() {
   highlightActiveConversation();
   showView("chat");
   messagesEl.replaceChildren();
+  renderSources(references("", []));
   lastRenderedDay = null;
   clearFindMarks();
   updateFindCount();
@@ -962,9 +912,6 @@ async function openConversation(conversationId, options = {}) {
       if (!ongoing.userSaved) {
         maybeAppendDaySeparator(new Date());
         messagesEl.append(createUserMessageElement(ongoing.userQuestion));
-      }
-      if (ongoing.rawAnswer) {
-        ongoing.contentEl.innerHTML = renderMarkdown(ongoing.rawAnswer);
       }
       messagesEl.append(ongoing.answerEl);
       setGeneratingState(true);
@@ -1022,8 +969,8 @@ async function ask(question) {
   maybeAppendDaySeparator(new Date());
   const userMessageEl = createUserMessageElement(question);
   const { answer, content: responseContentEl } = createAssistantMessageElement();
-  responseContentEl.innerHTML =
-    '<span class="typing-indicator"><span></span><span></span><span></span></span>';
+  responseContentEl.textContent = "Reviewing your question…";
+  if (!sources.hidden) closeSources(false);
   messagesEl.append(userMessageEl, answer);
 
   promptInput.value = "";
@@ -1036,9 +983,12 @@ async function ask(question) {
     userQuestion: question,
     userSaved: false,
     rawAnswer: "",
+    sources: [],
+    complete: false,
     answerEl: answer,
     contentEl: responseContentEl,
   };
+  messageSources.set(answer, references("", []));
   activeStreams.set(targetConversationId, streamState);
   setGeneratingState(true);
 
@@ -1072,6 +1022,7 @@ async function ask(question) {
     let sseBuffer = "";
 
     const handleSseBlock = (block) => {
+      if (controller.signal.aborted) return;
       if (!block.trim()) return;
       let eventName = "message";
       const dataLines = [];
@@ -1091,25 +1042,28 @@ async function ask(question) {
         streamState.userSaved = true;
         if (payload.id) userMessageEl.dataset.messageId = payload.id;
         setMessageTime(userMessageEl, payload.created_at);
+      } else if (eventName === "status") {
+        responseContentEl.textContent = payload.text;
+      } else if (eventName === "evidence") {
+        streamState.sources = payload.sources || [];
+        responseContentEl.textContent = "Writing your answer…";
       } else if (eventName === "token") {
         streamState.rawAnswer += payload.content || "";
-        streamState.contentEl.innerHTML = renderMarkdown(streamState.rawAnswer);
+        paintAnswer(answer, streamState.rawAnswer, streamState.sources);
         if (currentConversationId === targetConversationId) {
           scrollToBottomIfNearEnd();
         }
       } else if (eventName === "done") {
         if (payload.assistant_message?.content) {
           streamState.rawAnswer = payload.assistant_message.content;
-          streamState.contentEl.innerHTML = renderMarkdown(streamState.rawAnswer);
+          streamState.complete = true;
         }
         if (payload.assistant_message?.id) {
           answer.dataset.messageId = payload.assistant_message.id;
           setMessageTime(answer, payload.assistant_message.created_at);
         }
-        if (Array.isArray(payload.sources) && payload.sources.length) {
-          setAssistantSources(answer, payload.sources, payload.route_outcome);
-          renderSourcesPanel(payload.sources, payload.route_outcome);
-        }
+        paintAnswer(answer, streamState.rawAnswer,
+          payload.sources || payload.assistant_message?.sources || streamState.sources, true);
         if (!findBar.hidden && findInput.value.trim()) {
           runFind(findInput.value, { keepPosition: true });
         }
@@ -1137,7 +1091,7 @@ async function ask(question) {
       handleSseBlock(sseBuffer);
     }
 
-    if (streamError) {
+    if (streamError || !streamState.complete) {
       throw new Error(streamError);
     }
 
@@ -1149,8 +1103,8 @@ async function ask(question) {
       }
     } else {
       console.error("Message stream error:", error);
-      streamState.contentEl.textContent =
-        error.message || "Could not reach the chat service.";
+      messageSources.delete(answer);
+      streamState.contentEl.textContent = "I couldn’t finish the answer. Please try again.";
       if (currentConversationId === targetConversationId && !promptInput.value) {
         promptInput.value = question;
         autoResizePrompt();
@@ -1469,7 +1423,7 @@ document.addEventListener("click", (event) => {
   if (citation) {
     const answerEl = citation.closest(".message.assistant");
     const saved = answerEl ? messageSources.get(answerEl) : null;
-    if (saved) renderSourcesPanel(saved.sources, saved.routeOutcome);
+    if (saved) renderSources(saved);
     openSources(citation, citation.dataset.source);
   }
   if (

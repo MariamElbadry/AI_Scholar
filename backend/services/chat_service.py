@@ -24,7 +24,23 @@ from backend.services.rag_service import (
     extract_sources_payload,
     resolve_route,
 )
-from query_router import FIXED_OUT_OF_SCOPE_REPLY
+
+
+def answer_context(messages):
+    # Keep the evidence prompt in the context window even for long conversations.
+    history = [
+        {"role": "user" if m["role"] == "system" else m["role"], "content": m["content"][:500]}
+        for m in messages[:-1][-4:]
+    ]
+    return [*history, messages[-1]]
+
+
+def grounded_answer(answer, sources):
+    refs = re.findall(r"\[(\d+)\]", answer)
+    valid = {str(item["index"]) for item in sources}
+    if not refs or not set(refs) <= valid:
+        return "I couldn’t verify the answer against these papers. Review the related research below."
+    return answer
 
 
 async def generate_conversation_title(first_message: str) -> str:
@@ -211,21 +227,22 @@ async def send_message(
     decision = await resolve_route(content, recent_messages=messages[:-1])
     sources = extract_sources_payload(decision)
 
-    if decision.outcome in ("out_of_scope", "insufficient_evidence"):
-        answer = decision.reply_text or FIXED_OUT_OF_SCOPE_REPLY
+    if decision.outcome != "knowledge_base" or not sources:
+        answer = decision.reply_text or "I couldn’t find supporting evidence in the papers."
     else:
         routed_system_prompt = build_routed_system_prompt(SYSTEM_PROMPT, decision)
         try:
             answer = await generate_response(
-                messages,
+                answer_context(messages),
                 system_prompt=routed_system_prompt,
             )
+            answer = grounded_answer(answer, sources)
         except Exception as error:
             print(f"[QWEN ERROR] {error!r}")
             return {
                 "user_message": user_message,
                 "assistant_message": None,
-                "error": "The AI model is currently unavailable. Make sure Ollama is running with qwen3:4b.",
+                "error": "I couldn’t finish the answer. Please try again.",
             }
 
     try:
@@ -307,18 +324,22 @@ async def send_message_stream(
         print(f"[MEMORY ERROR] {error}")
         messages = _get_fallback_history(db, conversation_id)
 
+    yield ("status", {"text": "Looking through papers…"})
     decision = await resolve_route(content, recent_messages=messages[:-1])
     sources = extract_sources_payload(decision)
+    # Send only the same routed evidence as the authenticated final event.
+    if sources:
+        yield ("evidence", {"sources": sources})
 
-    if decision.outcome in ("out_of_scope", "insufficient_evidence"):
-        full_answer = decision.reply_text or FIXED_OUT_OF_SCOPE_REPLY
+    if decision.outcome != "knowledge_base" or not sources:
+        full_answer = decision.reply_text or "I couldn’t find supporting evidence in the papers."
         yield ("token", {"content": full_answer})
     else:
         routed_system_prompt = build_routed_system_prompt(SYSTEM_PROMPT, decision)
         chunks: list[str] = []
         try:
             async for token in generate_response_stream(
-                messages,
+                answer_context(messages),
                 system_prompt=routed_system_prompt,
             ):
                 chunks.append(token)
@@ -328,15 +349,13 @@ async def send_message_stream(
             yield (
                 "error",
                 {
-                    "message": "The AI model is currently unavailable. Make sure Ollama is running with qwen3:4b.",
+                    "message": "I couldn’t finish the answer. Please try again.",
                     "status": 503,
                 },
             )
             return
 
-        full_answer = "".join(chunks).strip()
-        if not full_answer:
-            full_answer = "I could not generate a response. Please try again."
+        full_answer = grounded_answer("".join(chunks).strip(), sources)
 
     try:
         assistant_message = Message(

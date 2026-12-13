@@ -4,6 +4,22 @@ AI Scholar is a research assistance prototype under development. It aims to help
 
 Researchers will be able to ask questions such as “What are the latest developments in this field?”, “How do these methods compare?”, and “Which datasets did these studies use?”. The planned retrieval-augmented generation (RAG) workflow will retrieve evidence from the stored collection and generate an answer with citations.
 
+## Start research chat with accounts
+
+Use Python 3.12 with SQLite FTS5. Start Ollama with the local model `qwen3:4b-instruct` available. Run these PowerShell commands from the repository root. Skip the first two commands if you already have the account environment.
+
+```powershell
+python -m venv "$HOME\.venvs\ai-scholar-accounts"
+& "$HOME\.venvs\ai-scholar-accounts\Scripts\python.exe" -m pip install -r requirements-accounts.txt
+& "$HOME\.venvs\ai-scholar-accounts\Scripts\python.exe" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+Open [Research chat](http://127.0.0.1:8000/ui/) and register or sign in. All accounts can search the shared research papers. Conversations and their saved passages belong to the signed-in account. Keep the server on loopback and protect the local database and signing key. The first registration inherits any pre-account chats.
+
+Place the collection at `data/chunks/chunks.jsonl` under the repository root. The first search builds or reuses `knowledge_base/chat-fts-v1.sqlite3`. Only paper text and titles enter that index. The account service uses a registered retriever or explicitly configured FAISS index in preference to this collection. It does not fall back to web search or an unsupported model answer. Check claims against the linked passages. Citation checks verify numbers, not scientific accuracy.
+
+Set `AI_SCHOLAR_MODEL` to override the Ollama chat model. Keep `SCHOLAR_EMBED_MODEL` unset for keyword search unless the original embedding model and row order are confirmed. Vector search also needs NumPy. The standalone `scripts/serve_chat.py` preview has no accounts or persistent chat history.
+
 ## Project status
 
 The OpenAlex collector produces research metadata for AI papers published in 2025 and 2026. The prototype also includes scripts for full-text acquisition, parsing, chunking, and search.
@@ -121,7 +137,7 @@ Optional environment variables:
 | `AI_SCHOLAR_TOKEN_DAYS` | `7` | Login lifetime in days |
 | `AI_SCHOLAR_DATABASE_URL` | `sqlite:///./backend/data/ai_scholar.db` | Chat database (any SQLAlchemy URL) |
 
-Run the tests with `python -m pytest tests -q`. They replace Ollama and the RAG router with stubs.
+Run the tests with `python -m pytest tests -q`. They use temporary databases, sample papers and simulated model answers.
 
 ## Roadmap
 

@@ -1,1 +1,2 @@
-langchain-ollama
+# Default chat uses Python's standard library and local Ollama.
+# Optional vector retrieval requires numpy.

@@ -1421,3 +1421,5 @@ mark.find-hit.current {
     width: auto;
   }
 }
+
+.message-content .paper-table table{margin:0;border-collapse:separate;overflow:visible}

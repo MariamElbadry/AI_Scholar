@@ -1,10 +1,11 @@
 import json
+import os
 from typing import AsyncGenerator, Optional
 
 import httpx
 
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
-MODEL_NAME = "qwen3:4b"
+MODEL_NAME = os.getenv("AI_SCHOLAR_MODEL", "qwen3:4b-instruct")
 KEEP_ALIVE = "30m"
 
 SYSTEM_PROMPT = """
@@ -64,8 +65,7 @@ def _build_payload(
         "think": False,
         "keep_alive": KEEP_ALIVE,
     }
-    if options:
-        payload["options"] = options
+    payload["options"] = {"num_ctx": 8192, **(options or {})}
     return payload
 
 
@@ -98,13 +98,11 @@ async def generate_response_stream(
         messages=messages,
         system_prompt=system_prompt,
         stream=True,
-        options=options or {"temperature": 0.5, "num_ctx": 4096},
+        options=options or {"temperature": 0.5, "num_ctx": 8192},
     )
 
-    # Qwen3's Ollama template opens <think> in the prompt, so the stream starts
-    # inside thinking and only emits </think> before the final answer.
-    in_think = MODEL_NAME.startswith("qwen3")
-    raw_chunks: list[str] = []
+    # Thinking is disabled in the request. Suppress explicit think blocks if present.
+    in_think = False
     buffer = ""
 
     async with client.stream("POST", OLLAMA_CHAT_URL, json=payload) as response:
@@ -116,13 +114,11 @@ async def generate_response_stream(
             token = chunk.get("message", {}).get("content", "")
             if token:
                 if in_think:
-                    raw_chunks.append(token)
                     buffer += token
                     end_idx = buffer.find("</think>")
                     if end_idx != -1:
                         remainder = buffer[end_idx + len("</think>"):].lstrip()
                         buffer = ""
-                        raw_chunks.clear()
                         in_think = False
                         if remainder:
                             yield remainder
@@ -136,7 +132,6 @@ async def generate_response_stream(
                             yield buffer[:start_idx]
                         buffer = buffer[start_idx + len("<think>"):]
                         in_think = True
-                        raw_chunks = [buffer] if buffer else []
                     else:
                         safe_len = max(0, len(buffer) - 6)
                         if safe_len > 0:
@@ -146,10 +141,8 @@ async def generate_response_stream(
             if chunk.get("done"):
                 break
 
-    if in_think and raw_chunks:
-        # Fallback if the model never emitted </think>
-        fallback = clean_response("".join(raw_chunks))
-        if fallback:
-            yield fallback
-    elif not in_think and buffer:
+        else:
+            raise EOFError("Answer stream ended before completion")
+
+    if not in_think and buffer:
         yield buffer
