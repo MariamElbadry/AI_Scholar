@@ -43,6 +43,60 @@ FIXED_OUT_OF_SCOPE_REPLY = (
     "I do not hold information to answer it."
 )
 
+# The collection is read in English and Arabic, so fixed replies follow the question.
+FIXED_OUT_OF_SCOPE_REPLY_AR = (
+    "هذا السؤال خارج نطاق مجموعة أوراق AI Scholar البحثية "
+    "(أدبيات الذكاء الاصطناعي 2025-2026 والمجالات التطبيقية التي تغطيها). "
+    "لا أملك معلومات للإجابة عنه."
+)
+
+INSUFFICIENT_EVIDENCE_REPLY = (
+    "I do not have enough verified evidence from the knowledge base or search "
+    "to give a reliable answer to this question."
+)
+INSUFFICIENT_EVIDENCE_REPLY_AR = (
+    "لا توجد أدلة موثوقة كافية في الأوراق أو في نتائج البحث "
+    "للإجابة عن هذا السؤال بثقة."
+)
+
+MODEL_UNAVAILABLE_REPLY = (
+    "The local Qwen model is not responding, so I cannot answer this yet. "
+    "Start Ollama (or check AI_SCHOLAR_MODEL) and ask again."
+)
+MODEL_UNAVAILABLE_REPLY_AR = (
+    "نموذج Qwen المحلي لا يستجيب الآن، لذلك لا أستطيع الإجابة. "
+    "شغّل Ollama أو راجع AI_SCHOLAR_MODEL ثم اسأل مرة أخرى."
+)
+
+RETRIEVAL_FAILED_REPLY = "I couldn’t search the papers. Please try again later."
+RETRIEVAL_FAILED_REPLY_AR = "تعذّر البحث في الأوراق. حاول مرة أخرى بعد قليل."
+
+_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+_WORD_CHAR_RE = re.compile(r"[^\W\d_]")
+
+
+def reply_language(question: str) -> str:
+    """Return ``ar`` when most of the question is written in Arabic."""
+    arabic = len(_ARABIC_CHAR_RE.findall(question or ""))
+    words = len(_WORD_CHAR_RE.findall(question or ""))
+    return "ar" if arabic and arabic * 2 >= words else "en"
+
+
+def out_of_scope_reply(question: str) -> str:
+    return FIXED_OUT_OF_SCOPE_REPLY_AR if reply_language(question) == "ar" else FIXED_OUT_OF_SCOPE_REPLY
+
+
+def insufficient_evidence_reply(question: str) -> str:
+    return INSUFFICIENT_EVIDENCE_REPLY_AR if reply_language(question) == "ar" else INSUFFICIENT_EVIDENCE_REPLY
+
+
+def model_unavailable_reply(question: str) -> str:
+    return MODEL_UNAVAILABLE_REPLY_AR if reply_language(question) == "ar" else MODEL_UNAVAILABLE_REPLY
+
+
+def retrieval_failed_reply(question: str) -> str:
+    return RETRIEVAL_FAILED_REPLY_AR if reply_language(question) == "ar" else RETRIEVAL_FAILED_REPLY
+
 # Core + expanded keywords representing in-scope AI & applied research topics
 IN_SCOPE_KEYWORDS = [
     "ai", "artificial intelligence", "machine learning", "ml", "deep learning", "dl",
@@ -132,6 +186,7 @@ RouteOutcome = Literal[
     "web_search",
     "insufficient_evidence",
     "llm_direct",
+    "model_unavailable",
 ]
 
 
@@ -167,7 +222,7 @@ def check_scope(question: str) -> ScopeResult:
         return ScopeResult(
             in_scope=False,
             reason="Empty question",
-            fixed_reply=FIXED_OUT_OF_SCOPE_REPLY,
+            fixed_reply=out_of_scope_reply(question),
             is_ambiguous=False,
         )
 
@@ -187,14 +242,14 @@ def check_scope(question: str) -> ScopeResult:
         return ScopeResult(
             in_scope=False,
             reason="Matched non-AI everyday topic",
-            fixed_reply=FIXED_OUT_OF_SCOPE_REPLY,
+            fixed_reply=out_of_scope_reply(question),
             is_ambiguous=False,
         )
 
     return ScopeResult(
         in_scope=False,
         reason="No AI research scope signal found",
-        fixed_reply=FIXED_OUT_OF_SCOPE_REPLY,
+        fixed_reply=out_of_scope_reply(question),
         is_ambiguous=True,
     )
 
@@ -341,7 +396,7 @@ def route_query(
             outcome="out_of_scope",
             reason=scope.reason,
             scope=scope,
-            reply_text=scope.fixed_reply or FIXED_OUT_OF_SCOPE_REPLY,
+            reply_text=scope.fixed_reply or out_of_scope_reply(question),
         )
 
     kb_ready = retriever is not None and retriever.is_ready
@@ -395,10 +450,7 @@ def route_query(
         scope=scope,
         kb_chunks=kb_chunks,
         top_kb_score=top_kb_score,
-        reply_text=(
-            "I do not have enough verified evidence from the knowledge base or search "
-            "to give a reliable answer to this question."
-        ),
+        reply_text=insufficient_evidence_reply(question),
     )
 
 
