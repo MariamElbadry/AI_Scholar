@@ -128,8 +128,8 @@ function formatPassage(root, text, cite) {
 function renderSources(group) {
   showing = group;
   sources.querySelectorAll("article").forEach(el => el.remove());
-  get("sources-title").textContent = group ? group.title : "Sample sources";
-  if (!group) return sources.append(...samples);
+  group = group || references("", []);
+  get("sources-title").textContent = group.title;
   const items = group.items;
   if (!items.length) {
     const empty = document.createElement("article");
