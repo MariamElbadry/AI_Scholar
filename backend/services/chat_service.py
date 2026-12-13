@@ -7,6 +7,9 @@ from typing import AsyncGenerator, Optional
 
 from sqlalchemy.orm import Session
 
+from answer_guard import guard_answer
+from query_router import insufficient_evidence_reply, model_unavailable_reply
+
 from backend import schemas
 from backend.database import SessionLocal
 from backend.models import Conversation, Message
@@ -36,11 +39,7 @@ def answer_context(messages):
 
 
 def grounded_answer(answer, sources):
-    refs = re.findall(r"\[(\d+)\]", answer)
-    valid = {str(item["index"]) for item in sources}
-    if not refs or not set(refs) <= valid:
-        return "I couldn’t verify the answer against these papers. Review the related research below."
-    return answer
+    return guard_answer(answer, (item["index"] for item in sources))
 
 
 async def generate_conversation_title(first_message: str) -> str:
@@ -228,7 +227,7 @@ async def send_message(
     sources = extract_sources_payload(decision)
 
     if decision.outcome != "knowledge_base" or not sources:
-        answer = decision.reply_text or "I couldn’t find supporting evidence in the papers."
+        answer = decision.reply_text or insufficient_evidence_reply(content)
     else:
         routed_system_prompt = build_routed_system_prompt(SYSTEM_PROMPT, decision)
         try:
@@ -242,7 +241,7 @@ async def send_message(
             return {
                 "user_message": user_message,
                 "assistant_message": None,
-                "error": "I couldn’t finish the answer. Please try again.",
+                "error": model_unavailable_reply(content),
             }
 
     try:
@@ -265,14 +264,14 @@ async def send_message(
         fallback_title = build_fallback_title(content)
         conversation.title = fallback_title
         db.commit()
-        if decision.outcome != "out_of_scope":
+        if decision.outcome == "knowledge_base":
             asyncio.create_task(
                 _refine_title_background(conversation_id, content, fallback_title)
             )
 
     db.refresh(conversation)
 
-    if needs_summary_update and decision.outcome != "out_of_scope":
+    if needs_summary_update and decision.outcome == "knowledge_base":
         asyncio.create_task(refresh_conversation_summary(conversation_id))
 
     return {
@@ -332,7 +331,7 @@ async def send_message_stream(
         yield ("evidence", {"sources": sources})
 
     if decision.outcome != "knowledge_base" or not sources:
-        full_answer = decision.reply_text or "I couldn’t find supporting evidence in the papers."
+        full_answer = decision.reply_text or insufficient_evidence_reply(content)
         yield ("token", {"content": full_answer})
     else:
         routed_system_prompt = build_routed_system_prompt(SYSTEM_PROMPT, decision)
@@ -349,7 +348,7 @@ async def send_message_stream(
             yield (
                 "error",
                 {
-                    "message": "I couldn’t finish the answer. Please try again.",
+                    "message": model_unavailable_reply(content),
                     "status": 503,
                 },
             )
@@ -377,14 +376,14 @@ async def send_message_stream(
         fallback_title = build_fallback_title(content)
         conversation.title = fallback_title
         db.commit()
-        if decision.outcome != "out_of_scope":
+        if decision.outcome == "knowledge_base":
             asyncio.create_task(
                 _refine_title_background(conversation_id, content, fallback_title)
             )
 
     db.refresh(conversation)
 
-    if needs_summary_update and decision.outcome != "out_of_scope":
+    if needs_summary_update and decision.outcome == "knowledge_base":
         asyncio.create_task(refresh_conversation_summary(conversation_id))
 
     yield (
