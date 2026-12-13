@@ -1,0 +1,7 @@
+# Optional: semantic search (BGE-M3), reranker and web search for the account app.
+# Install the CUDA build of PyTorch first if you have an NVIDIA GPU.
+numpy==1.26.4
+sentence-transformers==5.7.0
+transformers==5.14.1
+torch==2.13.0
+ddgs==9.16.1

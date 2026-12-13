@@ -40,6 +40,36 @@ By default the local search requires a relevance score of at least `0.55`. The s
 
 The standalone `scripts/serve_chat.py` preview has no accounts or persistent chat history.
 
+### Answer routing
+
+Every question goes through the same steps.
+
+1. **Scope.** Questions outside AI research get the fixed out-of-scope reply and are never searched. Keyword rules decide clear cases. With `AI_SCHOLAR_SEMANTIC_SCOPE=true`, BGE-M3 accepts questions whose meaning is clearly closer to a research area than to an everyday topic, in Arabic or English. The Qwen gate decides the rest.
+2. **Papers.** Arabic questions are translated into an English search query by Qwen. The paper search combines keywords (BM25) with optional BGE-M3 vectors and an optional reranker. Passages at or above the relevance floor are answered with citations.
+3. **Web.** An in-scope question with no matching passage is searched on the web (`ddgs`, several engines in turn). The answer cites the web pages and says that they are not from the paper collection. Set `AI_SCHOLAR_ENABLE_WEB_SEARCH=false` to turn this off.
+4. **General knowledge.** If the web returns nothing, Qwen answers from general AI knowledge and states that the answer is not from the paper collection.
+
+### Optional semantic search and reranker
+
+These features need extra packages and models (several GB) and work best on an NVIDIA GPU. Install them into the same environment as the app:
+
+```powershell
+& "$HOME\.venvs\ai-scholar-accounts\Scripts\python.exe" -m pip install -r requirements-search.txt
+```
+
+For a CUDA GPU, install the CUDA build of PyTorch from [pytorch.org](https://pytorch.org/get-started/locally/) first. Then add the settings you need to `.env` in the repository root. `.env` is not committed.
+
+| Variable | Example | Effect |
+|---|---|---|
+| `SCHOLAR_BGE_DB` | `D:\AI Scholar\knowledge_base\embeddings\batch-5.sqlite3` | BGE-M3 embedding databases from `scripts/embeddings.py`, separated by `;`. Vectors are matched to `chunks.jsonl` by chunk ID and text hash; stale vectors are skipped. |
+| `SCHOLAR_RERANKER` | `true` | Reranks the top 20 passages with `BAAI/bge-reranker-v2-m3` and uses its 0–1 score as relevance. |
+| `AI_SCHOLAR_RERANK_THRESHOLD` | `0.7` | Relevance floor when the reranker is on. |
+| `AI_SCHOLAR_SEMANTIC_SCOPE` | `true` | BGE-M3 scope check before the Qwen gate. It only accepts questions; it never rejects them. |
+| `AI_SCHOLAR_WARM_UP` | `true` | Loads the search models at startup so the first question does not wait. |
+| `HF_HUB_OFFLINE` | `1` | Use the downloaded models without contacting Hugging Face. |
+
+On 32 labelled questions against the dialect papers (`batch-5`), the reranker at 0.7 separated answerable from unanswerable questions 16 of 16 each way, including 12 questions held out from tuning. Re-tune the floor on the full team collection before relying on it.
+
 ## Project status
 
 The OpenAlex collector produces research metadata for AI papers published in 2025 and 2026. The prototype also includes scripts for full-text acquisition, parsing, chunking, and search.
