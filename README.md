@@ -104,6 +104,25 @@ Each line of `data/candidates.jsonl` contains one JSON record.
 
 Some records lack abstracts, DOIs, or usable full-text links. Exact identifier matching may leave preprint and publication records that need later version reconciliation. Reviews can provide context, while experimental claims need evidence from the studies reporting those experiments.
 
+## User accounts and chat history
+
+The chat app (`backend/` + `ui/`) requires an account. Each user sees only their own chats.
+
+- **Sign up / log in** with a username and password. Passwords are stored as bcrypt hashes. After login, the browser keeps a signed token (JWT, valid for 7 days) and sends it with every request.
+- **History**: chats and messages are saved in the database with their dates. The sidebar groups chats by last activity (Today, Yesterday, Previous 7 days, Previous 30 days, then by month). Each answer keeps its sources, so an old chat reopens with its citations.
+- **Search**: the sidebar box searches chat titles and message text across all of your chats. Clicking a result opens the chat at that message. **Find** (or Ctrl+F) searches inside the open chat. Search ignores letter case, Arabic diacritics and the variants أ/إ/آ/ا, ة/ه and ى/ي.
+- **Existing chats**: the first account created becomes the admin and receives the chats that existed before accounts were added. The admin cannot see other users' chats.
+
+Optional environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AI_SCHOLAR_JWT_SECRET` | generated once into `backend/data/jwt_secret.txt` | Token signing secret. Set it explicitly on a shared server and keep it private. |
+| `AI_SCHOLAR_TOKEN_DAYS` | `7` | Login lifetime in days |
+| `AI_SCHOLAR_DATABASE_URL` | `sqlite:///./backend/data/ai_scholar.db` | Chat database (any SQLAlchemy URL) |
+
+Run the tests with `python -m pytest tests -q`. They replace Ollama and the RAG router with stubs.
+
 ## Roadmap
 
 1. Fetch accessible full text and supplements, preserving source URLs and versions and recording download outcomes.
