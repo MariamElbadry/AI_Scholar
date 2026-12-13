@@ -14,7 +14,6 @@ const sendButton = get("composer").querySelector("[type=submit]");
 let pending = null;
 let history = [];
 let summary = "";
-const samples = [...sources.querySelectorAll("article")];
 let selected = references("", []);
 let showing = selected;
 
@@ -30,6 +29,7 @@ function showView(view) {
   renderSources(isChat ? selected : null);
   chat.hidden = !isChat;
   report.hidden = isChat;
+  sourceToggle.hidden = !isChat;
   get("view-label").textContent = isChat ? "Research chat" : "Evidence brief";
   for (const tab of tabs) {
     tab.setAttribute("aria-pressed", String(tab.dataset.view === view));

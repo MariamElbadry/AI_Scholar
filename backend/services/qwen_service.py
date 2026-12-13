@@ -111,6 +111,8 @@ async def generate_response_stream(
             if not line:
                 continue
             chunk = json.loads(line)
+            if chunk.get("error"):
+                raise RuntimeError("Ollama returned an error while generating the answer")
             token = chunk.get("message", {}).get("content", "")
             if token:
                 if in_think:

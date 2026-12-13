@@ -15,13 +15,14 @@ from backend.services import semantic_scope
 from backend.services.qwen_service import generate_response
 from scripts import retrieval
 from query_router import (
-    FIXED_OUT_OF_SCOPE_REPLY,
     BaseRetriever,
     KnowledgeBaseRetriever,
     RetrievedChunk,
     RouteDecision,
     ScopeResult,
     check_scope,
+    model_unavailable_reply,
+    retrieval_failed_reply,
     route_query,
 )
 
@@ -29,14 +30,13 @@ from query_router import (
 RAG_INDEX_PATH = os.getenv("AI_SCHOLAR_FAISS_INDEX", "")
 RAG_CHUNKS_PATH = os.getenv("AI_SCHOLAR_CHUNKS_PATH", "")
 RAG_SCORE_THRESHOLD = float(os.getenv("AI_SCHOLAR_KB_THRESHOLD", "0.55"))
-# BGE-M3 cosine similarity above which a local paper excerpt counts as a match.
-LOCAL_THRESHOLD = float(os.getenv("AI_SCHOLAR_LOCAL_THRESHOLD", "0.64"))
 # Reranker relevance (0 to 1) above which a local paper excerpt counts as a match.
 RERANK_THRESHOLD = float(os.getenv("AI_SCHOLAR_RERANK_THRESHOLD", "0.7"))
 ENABLE_WEB_SEARCH = os.getenv("AI_SCHOLAR_ENABLE_WEB_SEARCH", "true").strip().lower() in {
     "1", "true", "yes",
 }
 ARABIC = re.compile(r"[؀-ۿ]")
+
 
 
 @dataclass
@@ -50,20 +50,26 @@ class LocalPapers:
         return retrieval.CHUNKS.is_file()
 
     def retrieve(self, query, top_k=5):
-        papers, _ = retrieval.search(query)
-        return [
-            LocalChunk(
-                chunk_id=item["chunk_id"], paper_id=item["source_id"],
-                title=item["title"], section_path=item.get("section") or "",
-                page=item.get("page_start") or item.get("page"), text=item["text"],
-                # Reranker relevance, else BGE-M3 cosine similarity, else the fused rank.
-                score=item.get("relevance", item.get("similarity", item["rank_score"])),
-                metadata={k: item.get(k) for k in (
-                    "publication_year", "page_start", "page_end", "source_url", "doi"
-                )},
+        papers, _ = retrieval.search(query, limit=top_k)
+        chunks = []
+        for item in papers[:top_k]:
+            text = (item.get("text") or "").strip()
+            if len(text) < retrieval.MIN_PASSAGE_CHARS:
+                continue
+            chunks.append(
+                LocalChunk(
+                    chunk_id=item["chunk_id"], paper_id=item["source_id"],
+                    title=item["title"], section_path=item.get("section") or "",
+                    page=item.get("page_start") or item.get("page"), text=text,
+                    # Relevance, not rank: reranker score when enabled, else the
+                    # keyword coverage / BGE-M3 heuristic. The router compares it to the floor.
+                    score=item["relevance"],
+                    metadata={k: item.get(k) for k in (
+                        "publication_year", "page_start", "page_end", "source_url", "doi"
+                    )},
+                )
             )
-            for item in papers[:top_k]
-        ]
+        return chunks
 
 
 _rag_retriever: Optional[BaseRetriever] = None
@@ -120,6 +126,10 @@ def is_rag_ready() -> bool:
     return retriever is not None and retriever.is_ready
 
 
+class ModelUnavailableError(RuntimeError):
+    """The local Qwen model could not be reached or did not answer."""
+
+
 async def classify_scope_with_qwen(
     question: str,
     recent_messages: Optional[list[dict]] = None,
@@ -156,23 +166,27 @@ Reply with ONLY one word: IN_SCOPE or OUT_OF_SCOPE."""
             system_prompt="You are a strict topic classifier. Output only IN_SCOPE or OUT_OF_SCOPE.",
             options={"temperature": 0.0, "num_predict": 16},
         )
-        normalized = verdict.strip().upper()
-        if "IN_SCOPE" in normalized and "OUT_OF_SCOPE" not in normalized:
-            return ScopeResult(
-                in_scope=True,
-                reason="Classified as in-scope by Qwen scope gate",
-                fixed_reply=None,
-                is_ambiguous=False,
-            )
     except Exception as exc:
-        print(f"[SCOPE GATE WARNING] {exc!r}")
+        # A missing or stopped model is not the user's question being off-topic.
+        raise ModelUnavailableError(f"The scope gate could not reach the model: {exc!r}") from exc
 
-    return ScopeResult(
-        in_scope=False,
-        reason="Classified as out-of-scope (ambiguous query)",
-        fixed_reply=FIXED_OUT_OF_SCOPE_REPLY,
-        is_ambiguous=False,
-    )
+    normalized = verdict.strip().upper()
+    if normalized == "OUT_OF_SCOPE":
+        return ScopeResult(
+            in_scope=False,
+            reason="Classified as out-of-scope by Qwen scope gate",
+            fixed_reply=None,
+            is_ambiguous=False,
+        )
+    if normalized == "IN_SCOPE":
+        return ScopeResult(
+            in_scope=True,
+            reason="Classified as in-scope by Qwen scope gate",
+            fixed_reply=None,
+            is_ambiguous=False,
+        )
+
+    raise ModelUnavailableError("The scope gate did not return a valid verdict")
 
 
 async def resolve_route(
@@ -184,27 +198,34 @@ async def resolve_route(
     if scope.is_ambiguous and await asyncio.to_thread(semantic_scope.clearly_in_scope, question):
         scope = ScopeResult(in_scope=True, reason="Matched research scope by meaning (BGE-M3)")
     if scope.is_ambiguous:
-        scope = await classify_scope_with_qwen(question, recent_messages=recent_messages)
+        try:
+            scope = await classify_scope_with_qwen(question, recent_messages=recent_messages)
+        except ModelUnavailableError as exc:
+            logging.warning("Scope gate unavailable: %s", exc)
+            return RouteDecision(
+                outcome="model_unavailable",
+                scope=scope,
+                reason="The local Qwen model is not reachable",
+                reply_text=model_unavailable_reply(question),
+            )
 
     if not scope.in_scope:
         # Only AI research questions are searched or answered.
         return await asyncio.to_thread(route_query, question, scope_override=scope)
 
-    retriever = get_rag_retriever()
     search_text = question
     if ARABIC.search(question):
         search_text = await translate_to_english(question)
-    if isinstance(retriever, LocalPapers):
-        # Reranker and BGE-M3 give comparable scores; local ranks are ordering scores only.
-        if retrieval.reranker_enabled():
-            threshold = RERANK_THRESHOLD
-        elif retrieval.bge_databases():
-            threshold = LOCAL_THRESHOLD
-        else:
-            threshold = 0
-    else:
-        threshold = RAG_SCORE_THRESHOLD
     try:
+        retriever = get_rag_retriever()
+        if not isinstance(retriever, LocalPapers):
+            threshold = RAG_SCORE_THRESHOLD
+        elif retrieval.reranker_enabled():
+            # The reranker scores how well each passage answers the question (0 to 1).
+            threshold = RERANK_THRESHOLD
+        else:
+            # Keyword coverage or BGE-M3 cosine similarity (0 to 1).
+            threshold = retrieval.local_min_relevance()
         decision = await asyncio.to_thread(
             route_query,
             search_text,
@@ -221,6 +242,7 @@ async def resolve_route(
     if decision.outcome == "insufficient_evidence":
         # An AI question with no matching papers or web results still gets an answer.
         decision = replace(decision, outcome="llm_direct", kb_chunks=[], web_results=[],
+                           reply_text=None,
                            reason=decision.reason + "; answering from general knowledge")
     return decision
 
