@@ -1,4 +1,6 @@
 import json
+import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -22,9 +24,26 @@ from backend.services.qwen_service import close_http_client
 UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 
 
+def warm_up():
+    from backend.services import semantic_scope
+    from scripts import retrieval
+
+    try:
+        if retrieval.CHUNKS.is_file():
+            retrieval.search("warm up")
+        if semantic_scope.enabled():
+            semantic_scope.scope_margin("warm up")
+        print("Search models ready", flush=True)
+    except Exception as error:
+        print(f"[WARM-UP WARNING] {error!r}", flush=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     create_tables()
+    if os.getenv("AI_SCHOLAR_WARM_UP", "").strip().lower() in {"1", "true", "yes"}:
+        # Load the search models now so the first question does not wait for them.
+        threading.Thread(target=warm_up, daemon=True).start()
     yield
     await close_http_client()
 

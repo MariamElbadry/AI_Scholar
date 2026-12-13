@@ -254,6 +254,9 @@ def test_account_papers_and_private_history(client, users, tmp_path, monkeypatch
     monkeypatch.setattr(retrieval, "KB", tmp_path)
     monkeypatch.setattr(retrieval, "CACHE", tmp_path / "cache.db")
     monkeypatch.delenv("SCHOLAR_EMBED_MODEL", raising=False)
+    monkeypatch.delenv("SCHOLAR_BGE_DB", raising=False)
+    monkeypatch.delenv("AI_SCHOLAR_SEMANTIC_SCOPE", raising=False)
+    monkeypatch.setattr(rag_service, "ENABLE_WEB_SEARCH", False)
     monkeypatch.setattr(rag_service, "_rag_initialized", False)
     monkeypatch.setattr(rag_service, "_rag_retriever", None)
     monkeypatch.setattr(rag_service, "RAG_INDEX_PATH", "")
@@ -283,8 +286,14 @@ def test_account_papers_and_private_history(client, users, tmp_path, monkeypatch
     assert client.get(path, headers=_auth(token)).status_code == 404
     assert client.post(path + "/messages/stream", json={"content": "AI"}).status_code == 401
     monkeypatch.setattr(retrieval, "CHUNKS", tmp_path / "missing.jsonl")
+
+    async def general(messages, system_prompt):
+        assert "general knowledge, not the AI Scholar paper collection" in system_prompt
+        yield "General answer."
+
+    monkeypatch.setattr(chat_service, "generate_response_stream", general)
     missing = _ask(client, token, ids[1], "AI dental detection")["done"]
-    assert missing["route_outcome"] == "insufficient_evidence"
+    assert missing["route_outcome"] == "llm_direct"
     assert not missing["sources"]
     assert "verify" in chat_service.grounded_answer("Unsupported [5]", [source])
     assert "verify" in chat_service.grounded_answer("No reference", [source])

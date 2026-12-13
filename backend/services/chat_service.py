@@ -35,6 +35,17 @@ def answer_context(messages):
     return [*history, messages[-1]]
 
 
+def needs_model_answer(decision, sources):
+    """Papers and web results need sources; a general AI answer needs none."""
+    if decision.outcome == "llm_direct":
+        return True
+    return decision.outcome in {"knowledge_base", "web_search"} and bool(sources)
+
+
+def checked_answer(answer, sources):
+    return grounded_answer(answer, sources) if sources else answer
+
+
 def grounded_answer(answer, sources):
     refs = re.findall(r"\[(\d+)\]", answer)
     valid = {str(item["index"]) for item in sources}
@@ -227,7 +238,7 @@ async def send_message(
     decision = await resolve_route(content, recent_messages=messages[:-1])
     sources = extract_sources_payload(decision)
 
-    if decision.outcome != "knowledge_base" or not sources:
+    if not needs_model_answer(decision, sources):
         answer = decision.reply_text or "I couldn’t find supporting evidence in the papers."
     else:
         routed_system_prompt = build_routed_system_prompt(SYSTEM_PROMPT, decision)
@@ -236,7 +247,7 @@ async def send_message(
                 answer_context(messages),
                 system_prompt=routed_system_prompt,
             )
-            answer = grounded_answer(answer, sources)
+            answer = checked_answer(answer, sources)
         except Exception as error:
             print(f"[QWEN ERROR] {error!r}")
             return {
@@ -331,7 +342,7 @@ async def send_message_stream(
     if sources:
         yield ("evidence", {"sources": sources})
 
-    if decision.outcome != "knowledge_base" or not sources:
+    if not needs_model_answer(decision, sources):
         full_answer = decision.reply_text or "I couldn’t find supporting evidence in the papers."
         yield ("token", {"content": full_answer})
     else:
@@ -355,7 +366,7 @@ async def send_message_stream(
             )
             return
 
-        full_answer = grounded_answer("".join(chunks).strip(), sources)
+        full_answer = checked_answer("".join(chunks).strip(), sources)
 
     try:
         assistant_message = Message(
